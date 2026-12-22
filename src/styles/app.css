@@ -710,6 +710,166 @@ code {
   50% { opacity: 1; transform: scale(1.1); }
 }
 
+/* Per-document Animated Horizontal Flowline Rail */
+.doc-rail {
+  display: flex;
+  align-items: flex-start;
+  padding: 10px 6px 4px;
+  gap: 0;
+  overflow-x: auto;
+}
+
+.rail-node {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  min-width: 68px;
+  flex-shrink: 0;
+  position: relative;
+}
+
+.rail-dot {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  transition: background-color 0.25s ease, border-color 0.25s ease, color 0.25s ease, transform 0.25s ease;
+}
+
+.rail-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  text-align: center;
+  white-space: nowrap;
+  transition: color 0.25s ease;
+}
+
+.rail-node.is-done .rail-dot {
+  background: #059669;
+  border-color: var(--success);
+  color: #ffffff;
+}
+
+.rail-node.is-done .rail-label {
+  color: var(--success);
+}
+
+.rail-node.is-active .rail-dot {
+  transform: scale(1.06);
+}
+
+.rail-node.is-active.mode-ready .rail-dot,
+.rail-node.is-active.mode-processing .rail-dot {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.16);
+}
+
+.rail-node.is-active.mode-processing .rail-dot {
+  animation: node-pulse 1.35s ease-in-out infinite;
+}
+
+.rail-node.is-active.mode-ready .rail-label,
+.rail-node.is-active.mode-processing .rail-label {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.rail-node.is-active.mode-waiting .rail-dot {
+  background: var(--warning-soft);
+  border-color: var(--warning);
+  color: var(--warning);
+  box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.14);
+}
+
+.rail-node.is-active.mode-waiting .rail-label {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.rail-node.is-active.mode-error .rail-dot {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.rail-node.is-active.mode-error .rail-label {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.rail-connector {
+  flex: 1;
+  min-width: 18px;
+  height: 3px;
+  margin-top: 11px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  overflow: hidden;
+  position: relative;
+}
+
+.rail-connector-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.rail-connector.is-filled .rail-connector-fill {
+  background: var(--success);
+}
+
+.rail-connector.is-animating .rail-connector-fill {
+  background: linear-gradient(90deg, #0284c7, #38bdf8, #7dd3fc, #0284c7);
+  background-size: 220% 100%;
+  animation: line-shimmer 1.4s linear infinite;
+}
+
+@keyframes node-pulse {
+  0%, 100% { box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18); }
+  50% { box-shadow: 0 0 0 7px rgba(56, 189, 248, 0.05); }
+}
+
+@keyframes line-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -20% 0; }
+}
+
+/* Inline active-step controls (e.g. quick ref # entry right on card) */
+.inline-ref-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.inline-ref-form .input {
+  width: 110px;
+  padding: 5px 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-node.is-active.mode-processing .rail-dot,
+  .rail-connector.is-animating .rail-connector-fill,
+  .spinner-dot {
+    animation: none;
+  }
+}
+
 /* Expandable Details drawer (hidden until clicked!) */
 .details-toggle {
   margin-top: 2px;

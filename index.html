@@ -124,38 +124,40 @@
         </div>
       </section>
 
-      <!-- Step 2: Items to Process (hidden when empty? Show clean compact header) -->
-      <section id="items-panel" class="panel" hidden aria-label="Items to process">
+      <!-- Grouped Flowline Section: Cover Letters -->
+      <section id="group-cover-letters" class="panel" hidden aria-label="Cover Letters workflow">
         <div class="panel-header">
           <div>
-            <h2>Step 2 — Review &amp; process <span id="items-count" class="muted small"></span></h2>
+            <h2>Cover Letters <span id="cover-count" class="muted small"></span></h2>
+            <p class="panel-sub">Stage 1 draft → Save draft → Enter ref # → Stage 2 final .docx</p>
           </div>
           <div class="panel-actions">
-            <button id="btn-clear-items" type="button" class="btn btn-ghost btn-sm">Clear</button>
-            <button id="btn-process-all" type="button" class="btn btn-primary btn-sm" disabled>Process ready</button>
+            <button id="btn-process-cover" type="button" class="btn btn-secondary btn-sm" hidden>Process ready</button>
+            <button id="btn-clear-cover" type="button" class="btn btn-ghost btn-sm">Clear done</button>
           </div>
         </div>
-        <div id="items-list" class="items-list"></div>
+        <div id="cover-list" class="items-list"></div>
       </section>
 
-      <!-- Step 4: Ready to Save (direct Download to PC Downloads folder!) -->
-      <section id="results-panel" class="panel" hidden aria-label="Ready to save">
+      <!-- Grouped Flowline Section: PDF Signing -->
+      <section id="group-pdf-signing" class="panel" hidden aria-label="PDF Signing workflow">
         <div class="panel-header">
           <div>
-            <h2>Step 4 — Ready to save</h2>
-            <p class="panel-sub">Click <strong>Save</strong> to download directly to your PC Downloads folder.</p>
+            <h2>PDF Signing <span id="pdf-count" class="muted small"></span></h2>
+            <p class="panel-sub">Upload → Detect → Sign &amp; flatten → Save PDF (original filename kept)</p>
           </div>
           <div class="panel-actions">
-            <button id="btn-download-zip" type="button" class="btn btn-secondary btn-sm">Save all (.zip)</button>
-            <button id="btn-clear-results" type="button" class="btn btn-ghost btn-sm">Clear</button>
+            <button id="btn-process-pdf" type="button" class="btn btn-secondary btn-sm" hidden>Sign ready</button>
+            <button id="btn-download-zip" type="button" class="btn btn-secondary btn-sm" hidden>Save all (.zip)</button>
+            <button id="btn-clear-pdf" type="button" class="btn btn-ghost btn-sm">Clear done</button>
           </div>
         </div>
-        <div id="results-list" class="results-list"></div>
+        <div id="pdf-list" class="items-list"></div>
       </section>
 
-      <!-- Subtle empty hint when neither items nor results exist -->
+      <!-- Subtle empty hint when no active documents -->
       <div id="workflow-empty" class="empty-state">
-        Drop PDFs or paste titles above to start. Click <strong>Queue</strong>, <strong>History</strong>, or <strong>Setup</strong> tabs anytime you need details.
+        Drop PDFs or paste titles above to start. Each document will appear in its own animated flowline.
       </div>
     </main>
 

@@ -1,6 +1,7 @@
 /**
  * Anderson Workflow System — Main browser application entry point.
- * Dark theme, tabbed simplified UI, horizontal flowline status, direct PC Downloads saving.
+ * Dark theme, grouped animated per-document flowlines, single active-step CTA per card,
+ * direct PC Downloads saving, zero backend, zero AI, zero uploads.
  */
 
 import {
@@ -56,6 +57,7 @@ import { prepareSignatureCanvas } from './pdf/signature.js';
 import { analyzePdfForSigning, signAndFlattenPdf } from './pdf/signer.js';
 import { checkCoverLetter, checkSignedPdf } from './pdf/checks.js';
 import { $, escapeHtml, showToast } from './ui/dom.js';
+import { getFlowPathKey, renderDocRail } from './ui/flowline.js';
 import { openDocxPreviewModal, openPdfAdjustModal } from './ui/preview-modal.js';
 
 const state = {
@@ -63,8 +65,7 @@ const state = {
   activeProject: null,
   activeView: 'workflow',
   queue: [],
-  items: [],
-  results: [],
+  docs: [], // Unified per-document flowline cards (stay visible until "Clear done")
   history: [],
   sigCache: new Map(),
   pendingAssign: null,
@@ -106,7 +107,7 @@ async function hasRequiredAssets(project) {
 }
 
 // ---------------------------------------------------------------------------
-// View Navigation & Flowline
+// View Navigation & Top Flowline Summary
 // ---------------------------------------------------------------------------
 
 function switchView(view) {
@@ -118,27 +119,28 @@ function switchView(view) {
     const el = $(`#view-${v}`);
     if (el) el.hidden = v !== view;
   });
-  if (view === 'history') {
-    refreshHistoryView();
-  } else if (view === 'setup') {
-    renderSettingsTabs();
-  }
+  if (view === 'history') refreshHistoryView();
+  else if (view === 'setup') renderSettingsTabs();
 }
 
-function updateFlowline() {
-  const itemCount = state.items.length;
-  const queueCount = state.queue.length;
-  const saveCount = state.results.length;
+function updateFlowlineSummary() {
+  const activeReview = state.docs.filter((d) =>
+    ['classifying', 'ready', 'processing', 'processingStage1', 'processingStage2'].includes(d.status)
+  ).length;
+  const waitingCount = state.queue.length;
+  const readySaveCount = state.docs.filter((d) =>
+    ['draftReady', 'readyToSave'].includes(d.status)
+  ).length;
 
-  $('#flow-review-count').textContent = `${itemCount} item${itemCount === 1 ? '' : 's'}`;
-  $('#flow-queue-count').textContent = `${queueCount} draft${queueCount === 1 ? '' : 's'}`;
-  $('#flow-save-count').textContent = `${saveCount} ready`;
+  $('#flow-review-count').textContent = `${activeReview} active`;
+  $('#flow-queue-count').textContent = `${waitingCount} draft${waitingCount === 1 ? '' : 's'}`;
+  $('#flow-save-count').textContent = `${readySaveCount} ready`;
 
-  $('#flow-review').classList.toggle('has-items', itemCount > 0);
-  $('#flow-queue').classList.toggle('has-items', queueCount > 0);
-  $('#flow-save').classList.toggle('done-items', saveCount > 0);
+  $('#flow-review').classList.toggle('has-items', activeReview > 0);
+  $('#flow-queue').classList.toggle('has-items', waitingCount > 0);
+  $('#flow-save').classList.toggle('done-items', readySaveCount > 0);
 
-  $('#workflow-empty').hidden = itemCount > 0 || saveCount > 0;
+  $('#workflow-empty').hidden = state.docs.length > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -147,7 +149,6 @@ function updateFlowline() {
 
 async function init() {
   $('#hkt-today').textContent = getHktDateParts().display;
-
   await requestPersistentStorage();
 
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
@@ -179,10 +180,45 @@ async function reloadProjectsAndState() {
 
   state.queue = await listQueue(getProject().projectId);
   state.history = await listHistory(getProject().projectId);
+  syncQueuedDraftsIntoDocs();
   renderQueue();
-  renderItems();
-  renderResults();
-  updateFlowline();
+  renderWorkflowGroups();
+  updateFlowlineSummary();
+}
+
+/**
+ * Ensure any drafts saved in IndexedDB queue (e.g. from earlier browser session)
+ * also appear as Cover Letter flowline cards in waitingRef stage.
+ */
+function syncQueuedDraftsIntoDocs() {
+  for (const q of state.queue) {
+    const exists = state.docs.some((d) => d.queueId === q.id);
+    if (!exists) {
+      state.docs.push({
+        id: `qdoc-${q.id}`,
+        queueId: q.id,
+        source: 'text',
+        inputName: q.title,
+        title: q.title,
+        issueDate: q.issueDate,
+        issueDateDisplay: q.issueDateDisplay,
+        outputFilename: q.filename,
+        detectedType: 'coverLetterStage1',
+        userType: 'coverLetterStage1',
+        manualOverride: false,
+        reason: 'Waiting for Stage 2 reference number (loaded from queue)',
+        status: 'waitingRef',
+        draftBytes: q.docxBytes,
+        outputBytes: q.docxBytes,
+        outputRef: getProject().coverLetter.refPlaceholder,
+        checks: [],
+        passed: true,
+        progressPct: 100,
+        progressLabel: '',
+        errorMessage: '',
+      });
+    }
+  }
 }
 
 function renderProjectSwitcher() {
@@ -215,7 +251,7 @@ async function handlePdfFiles(fileList) {
     const hash = await sha256Hex(bytes);
     const dupMatches = await findHistoryByHash(hash, getProject().projectId);
 
-    const item = {
+    const doc = {
       id,
       source: 'pdf',
       inputName: file.name,
@@ -234,9 +270,12 @@ async function handlePdfFiles(fileList) {
       errorMessage: '',
       analysis: null,
       customPlacements: null,
+      outputBytes: null,
+      checks: [],
+      passed: false,
     };
-    state.items.push(item);
-    renderItems();
+    state.docs.push(doc);
+    renderWorkflowGroups();
 
     try {
       const pdfDoc = await loadPdfDocument(bytes);
@@ -245,9 +284,9 @@ async function handlePdfFiles(fileList) {
       let combinedText = '';
       let firstPageSize = null;
       for (let p = 1; p <= pagesToRead; p++) {
-        item.progressPct = Math.round((p / pagesToRead) * 50);
-        item.progressLabel = `Reading page ${p}/${pagesToRead}…`;
-        renderItems();
+        doc.progressPct = Math.round((p / pagesToRead) * 50);
+        doc.progressLabel = `Reading page ${p}/${pagesToRead}…`;
+        renderWorkflowGroups();
         const info = await extractPageTextItems(pdfDoc, p);
         if (p === 1) firstPageSize = { width: info.widthPt, height: info.heightPt };
         combinedText += ' ' + info.fullText;
@@ -255,12 +294,12 @@ async function handlePdfFiles(fileList) {
 
       let cls = classifyPdfFromText(combinedText, pageCount, firstPageSize);
       if (cls.detectedType === 'unsure' && combinedText.trim().length < 40) {
-        item.reason = 'Scanned PDF — running local OCR…';
+        doc.reason = 'Scanned PDF — running local OCR…';
         let ocrText = '';
         for (let p = 1; p <= pagesToRead; p++) {
-          item.progressPct = 50 + Math.round((p / pagesToRead) * 45);
-          item.progressLabel = `OCR page ${p}/${pagesToRead}…`;
-          renderItems();
+          doc.progressPct = 50 + Math.round((p / pagesToRead) * 45);
+          doc.progressLabel = `OCR page ${p}/${pagesToRead}…`;
+          renderWorkflowGroups();
           const rendered = await renderPageToCanvas(pdfDoc, p, 150);
           try {
             const res = await runOcrOnCanvas(rendered.canvas);
@@ -270,26 +309,26 @@ async function handlePdfFiles(fileList) {
           }
         }
         cls = classifyPdfFromText(ocrText, pageCount, firstPageSize);
-        item.usedOcr = true;
+        doc.usedOcr = true;
       }
       await pdfDoc.destroy();
 
-      item.detectedType = cls.detectedType;
-      item.userType = cls.detectedType === 'notInputCoverLetter' ? 'ignore' : cls.detectedType;
-      item.reason = cls.reason + (item.usedOcr ? ' (via local OCR)' : '');
-      item.status = 'ready';
-      item.progressPct = 100;
-      item.progressLabel = '';
+      doc.detectedType = cls.detectedType;
+      doc.userType = cls.detectedType === 'notInputCoverLetter' ? 'ignore' : cls.detectedType;
+      doc.reason = cls.reason + (doc.usedOcr ? ' (via local OCR)' : '');
+      doc.status = 'ready';
+      doc.progressPct = 100;
+      doc.progressLabel = '';
     } catch (err) {
-      item.detectedType = 'unsure';
-      item.userType = 'unsure';
-      item.reason = `Could not inspect PDF: ${err.message}`;
-      item.errorMessage = err.message;
-      item.status = 'ready';
-      item.progressPct = 0;
-      item.progressLabel = '';
+      doc.detectedType = 'unsure';
+      doc.userType = 'unsure';
+      doc.reason = `Could not inspect PDF: ${err.message}`;
+      doc.errorMessage = err.message;
+      doc.status = 'error';
+      doc.progressPct = 0;
+      doc.progressLabel = '';
     }
-    renderItems();
+    renderWorkflowGroups();
   }
 }
 
@@ -299,228 +338,655 @@ function handlePastedText() {
   if (!raw) return;
 
   const classified = classifyTextBatch(raw, getProject());
+  const refBatch = [];
   for (const c of classified) {
-    state.items.push({
+    if (c.detectedType === 'coverLetterStage2') {
+      refBatch.push(...(c.refNumbers || []));
+      continue;
+    }
+    state.docs.push({
       id: generateId(),
       source: 'text',
-      inputName: c.rawInput,
-      outputFilename: c.outputFilename || '',
+      inputName: c.title || c.rawInput,
       rawInput: c.rawInput,
       title: c.title || '',
       issueDate: c.issueDate || '',
       issueDateDisplay: c.issueDateDisplay || '',
-      refInput: c.refInput || '',
+      outputFilename: c.outputFilename || '',
       refNumber: c.refNumber || '',
-      refNumbers: c.refNumbers || [],
       detectedType: c.detectedType,
       userType: c.detectedType,
       manualOverride: false,
       reason: c.reason,
       status: 'ready',
+      progressPct: 0,
+      progressLabel: '',
+      errorMessage: '',
+      checks: [],
+      passed: false,
+      outputBytes: null,
+      draftBytes: null,
+      inspected: null,
+      queueId: null,
     });
   }
   ta.value = '';
-  renderItems();
+  renderWorkflowGroups();
+
+  if (refBatch.length > 0) {
+    openAssignConfirmation(refBatch);
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Rendering: Step 2 Items (clean + expandable Details)
+// Rendering Grouped Animated Flowlines
 // ---------------------------------------------------------------------------
 
-function renderItems() {
-  const panel = $('#items-panel');
-  const list = $('#items-list');
-  const countEl = $('#items-count');
-  const processBtn = $('#btn-process-all');
+function buildTypeOptions(selected) {
+  return Object.entries(JOB_LABELS)
+    .filter(([k]) => k !== 'notInputCoverLetter')
+    .map(
+      ([k, label]) =>
+        `<option value="${k}" ${selected === k ? 'selected' : ''}>${escapeHtml(label)}</option>`
+    )
+    .join('');
+}
 
-  panel.hidden = state.items.length === 0;
-  countEl.textContent = state.items.length ? `(${state.items.length})` : '';
-  processBtn.disabled = !state.items.some(
-    (i) => i.status === 'ready' && i.userType !== 'ignore' && i.userType !== 'unsure'
+function renderPrimaryAction(doc) {
+  const pathKey = getFlowPathKey(doc);
+
+  if (doc.status === 'classifying' || doc.status === 'processing' || doc.status === 'processingStage1' || doc.status === 'processingStage2') {
+    return `<span class="mini-stage stage-processing"><span class="spinner-dot"></span>${escapeHtml(doc.progressLabel || 'Working…')}</span>`;
+  }
+
+  if (doc.userType === 'ignore') {
+    return `<span class="status-badge">Ignored</span>`;
+  }
+
+  if (doc.userType === 'unsure') {
+    return `<span class="status-badge status-warn">Pick type in Details</span>`;
+  }
+
+  if (doc.status === 'error') {
+    return `<button type="button" class="btn btn-primary btn-sm" data-act="run-doc" data-id="${doc.id}">Retry</button>`;
+  }
+
+  if (pathKey === 'pdfSigning') {
+    if (doc.status === 'ready') {
+      return `
+        <button type="button" class="btn btn-secondary btn-sm" data-act="adjust" data-id="${doc.id}">Adjust</button>
+        <button type="button" class="btn btn-primary btn-sm" data-act="run-doc" data-id="${doc.id}">Sign &amp; Flatten</button>
+      `;
+    }
+    if (doc.status === 'readyToSave') {
+      return `<button type="button" class="btn btn-primary btn-sm" data-act="save-output" data-id="${doc.id}">Save PDF</button>`;
+    }
+    return `
+      <span class="mini-stage stage-done">✓ Done</span>
+      <button type="button" class="btn btn-ghost btn-sm" data-act="save-output" data-id="${doc.id}">Save again</button>
+    `;
+  }
+
+  if (pathKey === 'coverLetterCombined') {
+    if (doc.status === 'ready') {
+      return `<button type="button" class="btn btn-primary btn-sm" data-act="run-doc" data-id="${doc.id}">Generate Final</button>`;
+    }
+    if (doc.status === 'readyToSave') {
+      return `
+        <button type="button" class="btn btn-secondary btn-sm" data-act="preview-docx" data-id="${doc.id}">Preview</button>
+        <button type="button" class="btn btn-primary btn-sm" data-act="save-output" data-id="${doc.id}">Save .docx</button>
+      `;
+    }
+    return `
+      <span class="mini-stage stage-done">✓ Done</span>
+      <button type="button" class="btn btn-ghost btn-sm" data-act="save-output" data-id="${doc.id}">Save again</button>
+    `;
+  }
+
+  // coverLetter2Stage
+  if (doc.status === 'ready') {
+    return `<button type="button" class="btn btn-primary btn-sm" data-act="run-doc" data-id="${doc.id}">Create Stage 1</button>`;
+  }
+  if (doc.status === 'draftReady') {
+    return `<button type="button" class="btn btn-primary btn-sm" data-act="save-draft" data-id="${doc.id}">Save Draft</button>`;
+  }
+  if (doc.status === 'waitingRef') {
+    return `
+      <form class="inline-ref-form" data-act="apply-ref-form" data-id="${doc.id}">
+        <input type="text" class="input" name="refNum" placeholder="Ref # e.g. 15645" aria-label="Reference number" />
+        <button type="submit" class="btn btn-primary btn-sm">Finalize</button>
+      </form>
+    `;
+  }
+  if (doc.status === 'readyToSave') {
+    return `
+      <button type="button" class="btn btn-secondary btn-sm" data-act="preview-docx" data-id="${doc.id}">Preview</button>
+      <button type="button" class="btn btn-primary btn-sm" data-act="save-output" data-id="${doc.id}">Save .docx</button>
+    `;
+  }
+  return `
+    <span class="mini-stage stage-done">✓ Done</span>
+    <button type="button" class="btn btn-ghost btn-sm" data-act="save-output" data-id="${doc.id}">Save again</button>
+  `;
+}
+
+function renderDocCard(doc) {
+  const isFinalCover =
+    doc.source !== 'pdf' && ['readyToSave', 'saved'].includes(doc.status);
+  const subLabel =
+    doc.outputRef
+      ? doc.outputRef
+      : doc.issueDateDisplay
+        ? doc.issueDateDisplay
+        : doc.summary || '';
+
+  const checksHtml = (doc.checks || []).length
+    ? `<div class="checks-row">${doc.checks
+        .map(
+          (c) =>
+            `<span class="status-badge ${c.ok ? 'status-safe' : 'status-warn'}" title="${escapeHtml(c.detail)}">${c.ok ? '✓' : '!'} ${escapeHtml(c.label)}</span>`
+        )
+        .join('')}</div>`
+    : '';
+
+  const dupHtml = doc.duplicateOf
+    ? `<div class="inline-warning">
+         <span><strong>Duplicate:</strong> Already processed on ${escapeHtml(doc.duplicateOf.timestampHkt)} as <code>${escapeHtml(doc.duplicateOf.outputName)}</code>.</span>
+         <button type="button" class="btn btn-secondary btn-sm" data-act="ignore" data-id="${doc.id}">Ignore</button>
+       </div>`
+    : '';
+
+  const errHtml =
+    doc.status === 'error' && doc.errorMessage
+      ? `<div class="inline-warning" style="border-color:var(--danger-border);background:var(--danger-soft);color:var(--danger);">
+           <span><strong>Error:</strong> ${escapeHtml(doc.errorMessage)}</span>
+         </div>`
+      : '';
+
+  const wordTip = isFinalCover
+    ? `<div class="word-note">To make the PDF, open <code>${escapeHtml(doc.outputFilename)}</code> in Microsoft Word → <strong>File &gt; Save As &gt; PDF</strong>.</div>`
+    : '';
+
+  return `
+    <article class="doc-row" data-doc-id="${doc.id}">
+      <div class="doc-main">
+        <div class="doc-title-col">
+          <div class="doc-name">${escapeHtml(doc.inputName)}</div>
+          <div class="doc-meta-line">
+            ${subLabel ? `<span>${escapeHtml(subLabel)}</span>` : ''}
+            <details class="details-toggle">
+              <summary>Details ▾</summary>
+              <div class="details-body">
+                <div class="muted">${escapeHtml(doc.reason || '')}</div>
+                <div class="item-filename-row">
+                  <label for="type-${doc.id}">Type:</label>
+                  <select id="type-${doc.id}" class="select select-compact" data-act="change-type" data-id="${doc.id}" ${doc.status !== 'ready' && doc.status !== 'error' ? 'disabled' : ''}>
+                    ${buildTypeOptions(doc.userType)}
+                  </select>
+                </div>
+                ${
+                  doc.outputFilename
+                    ? `<div class="item-filename-row">
+                         <label for="out-${doc.id}">Output:</label>
+                         <input id="out-${doc.id}" type="text" class="input" data-act="edit-filename" data-id="${doc.id}" value="${escapeHtml(doc.outputFilename)}" />
+                       </div>`
+                    : ''
+                }
+                ${wordTip}
+                ${checksHtml}
+              </div>
+            </details>
+          </div>
+        </div>
+        <div class="doc-actions">
+          ${renderPrimaryAction(doc)}
+          <button type="button" class="btn btn-danger-ghost btn-sm" data-act="remove" data-id="${doc.id}" title="Remove from list">✕</button>
+        </div>
+      </div>
+
+      ${renderDocRail(doc)}
+      ${errHtml}
+      ${dupHtml}
+    </article>
+  `;
+}
+
+function renderWorkflowGroups() {
+  const coverDocs = state.docs.filter((d) => getFlowPathKey(d) !== 'pdfSigning');
+  const pdfDocs = state.docs.filter((d) => getFlowPathKey(d) === 'pdfSigning');
+
+  const coverSection = $('#group-cover-letters');
+  const pdfSection = $('#group-pdf-signing');
+
+  coverSection.hidden = coverDocs.length === 0;
+  pdfSection.hidden = pdfDocs.length === 0;
+
+  $('#cover-count').textContent = coverDocs.length ? `(${coverDocs.length})` : '';
+  $('#pdf-count').textContent = pdfDocs.length ? `(${pdfDocs.length})` : '';
+
+  const coverReadyCount = coverDocs.filter(
+    (d) => (d.status === 'ready' || d.status === 'error') && d.userType !== 'ignore' && d.userType !== 'unsure'
+  ).length;
+  const pdfReadyCount = pdfDocs.filter(
+    (d) => (d.status === 'ready' || d.status === 'error') && d.userType !== 'ignore' && d.userType !== 'unsure'
+  ).length;
+  const pdfSaveableCount = pdfDocs.filter((d) => d.outputBytes && (d.status === 'readyToSave' || d.status === 'saved')).length;
+
+  const btnCover = $('#btn-process-cover');
+  btnCover.hidden = coverReadyCount < 2;
+  btnCover.textContent = `Process all (${coverReadyCount})`;
+
+  const btnPdf = $('#btn-process-pdf');
+  btnPdf.hidden = pdfReadyCount < 2;
+  btnPdf.textContent = `Sign all (${pdfReadyCount})`;
+
+  const btnZip = $('#btn-download-zip');
+  btnZip.hidden = pdfSaveableCount < 2;
+
+  $('#cover-list').innerHTML = coverDocs.map(renderDocCard).join('');
+  $('#pdf-list').innerHTML = pdfDocs.map(renderDocCard).join('');
+
+  bindDocCardEvents();
+  updateFlowlineSummary();
+}
+
+function bindDocCardEvents() {
+  document.querySelectorAll('[data-act="run-doc"]').forEach((btn) =>
+    btn.addEventListener('click', () => runSingleDoc(btn.dataset.id))
   );
+  document.querySelectorAll('[data-act="adjust"]').forEach((btn) =>
+    btn.addEventListener('click', () => previewPdfDoc(btn.dataset.id))
+  );
+  document.querySelectorAll('[data-act="save-draft"]').forEach((btn) =>
+    btn.addEventListener('click', () => saveStage1DraftDoc(btn.dataset.id))
+  );
+  document.querySelectorAll('[data-act="save-output"]').forEach((btn) =>
+    btn.addEventListener('click', () => saveFinalDoc(btn.dataset.id))
+  );
+  document.querySelectorAll('[data-act="preview-docx"]').forEach((btn) =>
+    btn.addEventListener('click', () => previewDocxCard(btn.dataset.id))
+  );
+  document.querySelectorAll('[data-act="remove"]').forEach((btn) =>
+    btn.addEventListener('click', () => removeDocCard(btn.dataset.id))
+  );
+  document.querySelectorAll('[data-act="ignore"]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const d = state.docs.find((x) => x.id === btn.dataset.id);
+      if (d) {
+        d.userType = 'ignore';
+        renderWorkflowGroups();
+      }
+    })
+  );
+  document.querySelectorAll('[data-act="change-type"]').forEach((sel) =>
+    sel.addEventListener('change', (e) => {
+      const d = state.docs.find((x) => x.id === sel.dataset.id);
+      if (!d) return;
+      d.userType = e.target.value;
+      d.manualOverride = d.userType !== d.detectedType;
+      d.analysis = null;
+      d.customPlacements = null;
+      renderWorkflowGroups();
+    })
+  );
+  document.querySelectorAll('[data-act="edit-filename"]').forEach((inp) =>
+    inp.addEventListener('change', (e) => {
+      const d = state.docs.find((x) => x.id === inp.dataset.id);
+      if (!d) return;
+      const val = e.target.value.trim();
+      d.outputFilename =
+        d.source === 'pdf' ? ensurePdfExtension(val) : val.endsWith('.docx') ? val : `${val}.docx`;
+      e.target.value = d.outputFilename;
+    })
+  );
+  document.querySelectorAll('[data-act="apply-ref-form"]').forEach((form) =>
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const refNum = new FormData(form).get('refNum')?.toString().trim() || '';
+      applyInlineStage2(form.dataset.id, refNum);
+    })
+  );
+}
 
-  if (state.items.length === 0) {
-    list.innerHTML = '';
-    updateFlowline();
+// ---------------------------------------------------------------------------
+// Per-Document Actions
+// ---------------------------------------------------------------------------
+
+async function runSingleDoc(docId) {
+  const doc = state.docs.find((d) => d.id === docId);
+  if (!doc) return;
+  const project = getProject();
+
+  doc.errorMessage = '';
+  try {
+    if (doc.userType === 'coverLetterStage1') {
+      doc.status = 'processingStage1';
+      doc.progressPct = 35;
+      doc.progressLabel = 'Creating Stage 1…';
+      renderWorkflowGroups();
+
+      const templateBytes = await getTemplateBytes(project);
+      const draft = await createStage1Draft({
+        templateBytes,
+        title: doc.title || doc.inputName,
+        issueDate: doc.issueDate || null,
+        projectConfig: project,
+      });
+      const inspected = await inspectCoverLetterDocx(draft.bytes);
+      const outName = doc.outputFilename || draft.filename;
+      const qa = checkCoverLetter({
+        stage: 1,
+        filename: outName,
+        inspected,
+        expectedRef: project.coverLetter.refPlaceholder,
+      });
+
+      const qEntry = await addQueueItem({
+        projectId: project.projectId,
+        title: draft.meta.reTitle,
+        issueDate: draft.meta.issueDate,
+        issueDateDisplay: draft.meta.dateDisplay,
+        filename: outName,
+        docxBytes: draft.bytes,
+      });
+      await addHistoryEntry({
+        timestampHkt: getHktDateParts().isoHkt,
+        projectId: project.projectId,
+        jobType: 'coverLetterStage1',
+        inputName: doc.inputName,
+        inputHash: await sha256Hex(draft.bytes),
+        outputName: outName,
+        refUsed: draft.meta.ourRef,
+        manualOverride: doc.manualOverride,
+      });
+
+      doc.queueId = qEntry.id;
+      doc.draftBytes = draft.bytes;
+      doc.outputBytes = draft.bytes;
+      doc.outputFilename = outName;
+      doc.outputRef = draft.meta.ourRef;
+      doc.inspected = inspected;
+      doc.checks = qa.checks;
+      doc.passed = qa.passed;
+      doc.status = 'draftReady';
+      doc.progressPct = 100;
+      doc.progressLabel = '';
+
+      state.queue = await listQueue(project.projectId);
+      renderQueue();
+      renderWorkflowGroups();
+      showToast('Stage 1 draft ready — click "Save Draft".', 'success');
+    } else if (doc.userType === 'coverLetterCombined') {
+      doc.status = 'processing';
+      doc.progressPct = 40;
+      doc.progressLabel = 'Generating…';
+      renderWorkflowGroups();
+
+      const templateBytes = await getTemplateBytes(project);
+      const draft = await createStage1Draft({
+        templateBytes,
+        title: doc.title || doc.inputName,
+        issueDate: doc.issueDate || null,
+        projectConfig: project,
+      });
+      doc.progressPct = 75;
+      doc.progressLabel = `Applying #${doc.refNumber}…`;
+      renderWorkflowGroups();
+
+      const finalDoc = await applyStage2Ref({
+        draftBytes: draft.bytes,
+        refNumber: doc.refNumber,
+        draftFilename: doc.outputFilename || draft.filename,
+        projectConfig: project,
+      });
+      const inspected = await inspectCoverLetterDocx(finalDoc.bytes);
+      const qa = checkCoverLetter({
+        stage: 2,
+        filename: finalDoc.filename,
+        inspected,
+        expectedRef: finalDoc.meta.ourRef,
+      });
+      await addHistoryEntry({
+        timestampHkt: getHktDateParts().isoHkt,
+        projectId: project.projectId,
+        jobType: 'coverLetterCombined',
+        inputName: doc.inputName,
+        inputHash: await sha256Hex(finalDoc.bytes),
+        outputName: finalDoc.filename,
+        refUsed: finalDoc.meta.ourRef,
+        manualOverride: doc.manualOverride,
+      });
+
+      doc.outputBytes = finalDoc.bytes;
+      doc.outputFilename = finalDoc.filename;
+      doc.outputRef = finalDoc.meta.ourRef;
+      doc.inspected = inspected;
+      doc.checks = qa.checks;
+      doc.passed = qa.passed;
+      doc.status = 'readyToSave';
+      doc.progressPct = 100;
+      doc.progressLabel = '';
+      renderWorkflowGroups();
+      showToast(`Final .docx ready (${finalDoc.meta.ourRef}).`, 'success');
+    } else if (['designDrawing', 'checkCert', 'iceCert'].includes(doc.userType)) {
+      doc.status = 'processing';
+      doc.progressPct = 12;
+      doc.progressLabel = 'Detecting anchor…';
+      renderWorkflowGroups();
+
+      const sigInfo = await getSignatureInfo(project);
+      const analysis =
+        doc.analysis ||
+        (await analyzePdfForSigning({
+          pdfBytes: doc.bytes,
+          jobType: doc.userType,
+          sigInfo,
+          projectConfig: project,
+        }));
+
+      const placements =
+        doc.customPlacements ||
+        analysis.pages.map((p) => ({
+          pageNumber: p.pageNumber,
+          shouldSign: p.placement.shouldSign,
+          xPt: p.placement.xPt,
+          yPt: p.placement.yPt,
+          widthPt: p.placement.widthPt,
+          heightPt: p.placement.heightPt,
+          likelyAlreadySigned: p.placement.likelyAlreadySigned,
+        }));
+
+      const flagged = placements.filter((pl) => pl.shouldSign && pl.likelyAlreadySigned);
+      if (flagged.length > 0 && !doc.customPlacements) {
+        const proceed = window.confirm(
+          `"${doc.inputName}" appears to already have dark ink in the signature spot on page ${flagged
+            .map((f) => f.pageNumber)
+            .join(', ')}.\n\nClick OK to sign anyway, or Cancel to adjust.`
+        );
+        if (!proceed) {
+          doc.analysis = analysis;
+          doc.status = 'ready';
+          doc.progressPct = 0;
+          doc.progressLabel = '';
+          renderWorkflowGroups();
+          return;
+        }
+      }
+
+      const outFilename = ensurePdfExtension(doc.outputFilename || doc.inputName);
+      const signed = await signAndFlattenPdf({
+        pdfBytes: doc.bytes,
+        sigInfo,
+        placements,
+        dpi: analysis.dpi,
+        onProgress: ({ page, total }) => {
+          doc.progressPct = 15 + Math.round((page / total) * 75);
+          doc.progressLabel = `Signing ${page}/${total}…`;
+          renderWorkflowGroups();
+        },
+      });
+      doc.progressPct = 95;
+      doc.progressLabel = 'Checking PDF…';
+      renderWorkflowGroups();
+
+      const qa = await checkSignedPdf({
+        inputFilename: doc.inputName,
+        outputFilename: outFilename,
+        expectedPages: analysis.pages,
+        outputBytes: signed.bytes,
+      });
+
+      await addHistoryEntry({
+        timestampHkt: getHktDateParts().isoHkt,
+        projectId: project.projectId,
+        jobType: doc.userType,
+        inputName: doc.inputName,
+        inputHash: doc.hash,
+        outputName: outFilename,
+        manualOverride: doc.manualOverride,
+        notes: `${signed.pageCount}p @ ${signed.dpi} DPI`,
+      });
+
+      const signedCount = placements.filter((p) => p.shouldSign).length;
+      doc.outputBytes = signed.bytes;
+      doc.outputFilename = outFilename;
+      doc.checks = qa.checks;
+      doc.passed = qa.passed;
+      doc.summary = `${signedCount}/${signed.pageCount}p · ${signed.dpi} DPI`;
+      doc.status = 'readyToSave';
+      doc.progressPct = 100;
+      doc.progressLabel = '';
+      renderWorkflowGroups();
+      showToast(`Signed ${outFilename} — ready to save!`, 'success');
+    }
+  } catch (err) {
+    doc.status = 'error';
+    doc.progressPct = 0;
+    doc.progressLabel = '';
+    doc.errorMessage = err.message || 'Processing failed.';
+    renderWorkflowGroups();
+    showToast(`${doc.inputName}: ${doc.errorMessage}`, 'error', 6000);
+  }
+}
+
+async function saveStage1DraftDoc(docId) {
+  const doc = state.docs.find((d) => d.id === docId);
+  if (!doc || !doc.draftBytes) return;
+  const res = await saveFile(
+    doc.outputFilename,
+    doc.draftBytes,
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  );
+  doc.status = 'waitingRef';
+  renderWorkflowGroups();
+  showToast(`Stage 1 saved to Downloads: ${res.location}`, 'success');
+}
+
+async function applyInlineStage2(docId, refNum) {
+  const doc = state.docs.find((d) => d.id === docId);
+  if (!doc) return;
+  if (!/^\d{4,6}$/.test(refNum)) {
+    showToast('Enter a 4–6 digit reference number (e.g. 15645).', 'error');
     return;
   }
 
-  const optionsHtml = (selected) =>
-    Object.entries(JOB_LABELS)
-      .filter(([k]) => k !== 'notInputCoverLetter')
-      .map(
-        ([k, label]) =>
-          `<option value="${k}" ${selected === k ? 'selected' : ''}>${escapeHtml(label)}</option>`
-      )
-      .join('');
+  const project = getProject();
+  doc.stage2Started = true;
+  doc.status = 'processingStage2';
+  doc.progressPct = 50;
+  doc.progressLabel = `Applying #${refNum}…`;
+  renderWorkflowGroups();
 
-  list.innerHTML = state.items
-    .map((item) => {
-      const isPdf = item.source === 'pdf';
-      const isSigningJob = ['designDrawing', 'checkCert', 'iceCert'].includes(item.userType);
-      const showFilename =
-        (isPdf && isSigningJob) ||
-        item.userType === 'coverLetterStage1' ||
-        item.userType === 'coverLetterCombined';
-
-      const stageBadge =
-        item.status === 'classifying'
-          ? '<span class="mini-stage stage-processing"><span class="spinner-dot"></span>Analyzing…</span>'
-          : item.status === 'processing'
-            ? '<span class="mini-stage stage-processing"><span class="spinner-dot"></span>Processing…</span>'
-            : item.status === 'error'
-              ? '<span class="mini-stage stage-error">✕ Failed</span>'
-              : item.status === 'done'
-                ? '<span class="mini-stage stage-done">✓ Done</span>'
-                : item.userType === 'unsure'
-                  ? '<span class="status-badge status-warn">Pick type</span>'
-                  : item.userType === 'ignore'
-                    ? '<span class="status-badge">Ignored</span>'
-                    : '<span class="mini-stage stage-review">Step 2 · Ready</span>';
-
-      const showProgress = item.status === 'classifying' || item.status === 'processing';
-      const pct = Math.max(0, Math.min(100, item.progressPct ?? 0));
-      const progressHtml = showProgress
-        ? `<div class="doc-progress-wrap" aria-live="polite">
-             <div class="doc-progress-track">
-               <div class="doc-progress-fill" style="width:${pct}%"></div>
-             </div>
-             <span class="doc-progress-label">${escapeHtml(item.progressLabel || `${pct}%`)}</span>
-           </div>`
-        : '';
-
-      const errorHtml =
-        item.status === 'error' && item.errorMessage
-          ? `<div class="inline-warning" style="border-color:var(--danger-border);background:var(--danger-soft);color:var(--danger);">
-               <span><strong>Error:</strong> ${escapeHtml(item.errorMessage)}</span>
-             </div>`
-          : '';
-
-      const dupHtml = item.duplicateOf
-        ? `<div class="inline-warning">
-             <span><strong>Duplicate:</strong> Already processed on ${escapeHtml(item.duplicateOf.timestampHkt)} as <code>${escapeHtml(item.duplicateOf.outputName)}</code>.</span>
-             <button type="button" class="btn btn-secondary btn-sm" data-action="ignore-item" data-id="${item.id}">Ignore</button>
-           </div>`
-        : '';
-
-      const warnNotInput =
-        item.detectedType === 'notInputCoverLetter' && item.userType === 'ignore'
-          ? `<div class="inline-warning"><span>${escapeHtml(item.reason)}</span></div>`
-          : '';
-
-      return `
-        <div class="doc-row" data-id="${item.id}">
-          <div class="doc-main">
-            <div class="doc-title-col">
-              <div class="doc-name">${escapeHtml(item.inputName)}</div>
-              <div class="doc-meta-line">
-                ${stageBadge}
-                <details class="details-toggle">
-                  <summary>Details ▾</summary>
-                  <div class="details-body">
-                    <div class="muted">${escapeHtml(item.reason)}</div>
-                    ${
-                      showFilename
-                        ? `<div class="item-filename-row">
-                             <label for="out-${item.id}">Output name:</label>
-                             <input id="out-${item.id}" type="text" class="input" data-action="edit-filename" data-id="${item.id}" value="${escapeHtml(item.outputFilename)}" />
-                           </div>`
-                        : ''
-                    }
-                  </div>
-                </details>
-              </div>
-            </div>
-            <div class="doc-actions">
-              <select class="select select-compact" data-action="change-type" data-id="${item.id}" aria-label="Document type" ${item.status === 'processing' ? 'disabled' : ''}>
-                ${optionsHtml(item.userType)}
-              </select>
-              ${
-                isPdf && isSigningJob
-                  ? `<button type="button" class="btn btn-secondary btn-sm" data-action="preview-item" data-id="${item.id}" ${item.status === 'processing' ? 'disabled' : ''}>Adjust</button>`
-                  : ''
-              }
-              <button type="button" class="btn btn-danger-ghost btn-sm" data-action="remove-item" data-id="${item.id}" title="Remove" ${item.status === 'processing' ? 'disabled' : ''}>✕</button>
-            </div>
-          </div>
-          ${progressHtml}
-          ${errorHtml}
-          ${dupHtml}
-          ${warnNotInput}
-        </div>
-      `;
-    })
-    .join('');
-
-  list.querySelectorAll('[data-action="change-type"]').forEach((sel) => {
-    sel.addEventListener('change', (e) => {
-      const item = state.items.find((x) => x.id === sel.dataset.id);
-      if (!item) return;
-      item.userType = e.target.value;
-      item.manualOverride = item.userType !== item.detectedType;
-      item.analysis = null;
-      item.customPlacements = null;
-      renderItems();
+  try {
+    const finalDoc = await applyStage2Ref({
+      draftBytes: doc.draftBytes,
+      refNumber: refNum,
+      draftFilename: doc.outputFilename,
+      projectConfig: project,
     });
-  });
-
-  list.querySelectorAll('[data-action="edit-filename"]').forEach((inp) => {
-    inp.addEventListener('change', (e) => {
-      const item = state.items.find((x) => x.id === inp.dataset.id);
-      if (!item) return;
-      const val = e.target.value.trim();
-      item.outputFilename =
-        item.source === 'pdf' ? ensurePdfExtension(val) : val.endsWith('.docx') ? val : `${val}.docx`;
-      e.target.value = item.outputFilename;
+    const inspected = await inspectCoverLetterDocx(finalDoc.bytes);
+    const qa = checkCoverLetter({
+      stage: 2,
+      filename: finalDoc.filename,
+      inspected,
+      expectedRef: finalDoc.meta.ourRef,
     });
-  });
 
-  list.querySelectorAll('[data-action="remove-item"]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.items = state.items.filter((x) => x.id !== btn.dataset.id);
-      renderItems();
+    if (doc.queueId) {
+      await deleteQueueItem(doc.queueId);
+      doc.queueId = null;
+    }
+    await addHistoryEntry({
+      timestampHkt: getHktDateParts().isoHkt,
+      projectId: project.projectId,
+      jobType: 'coverLetterStage2',
+      inputName: doc.outputFilename,
+      inputHash: await sha256Hex(finalDoc.bytes),
+      outputName: finalDoc.filename,
+      refUsed: finalDoc.meta.ourRef,
     });
-  });
 
-  list.querySelectorAll('[data-action="ignore-item"]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const item = state.items.find((x) => x.id === btn.dataset.id);
-      if (item) {
-        item.userType = 'ignore';
-        renderItems();
-      }
-    });
-  });
+    doc.outputBytes = finalDoc.bytes;
+    doc.outputRef = finalDoc.meta.ourRef;
+    doc.inspected = inspected;
+    doc.checks = qa.checks;
+    doc.passed = qa.passed;
+    doc.status = 'readyToSave';
+    doc.progressPct = 100;
+    doc.progressLabel = '';
 
-  list.querySelectorAll('[data-action="preview-item"]').forEach((btn) => {
-    btn.addEventListener('click', () => previewPdfItem(btn.dataset.id));
-  });
-
-  updateFlowline();
+    state.queue = await listQueue(project.projectId);
+    renderQueue();
+    renderWorkflowGroups();
+    showToast(`Final .docx ready (${finalDoc.meta.ourRef})!`, 'success');
+  } catch (err) {
+    doc.status = 'error';
+    doc.errorMessage = err.message;
+    renderWorkflowGroups();
+    showToast(err.message, 'error');
+  }
 }
 
-async function previewPdfItem(id) {
-  const item = state.items.find((x) => x.id === id);
-  if (!item) return;
+async function saveFinalDoc(docId) {
+  const doc = state.docs.find((d) => d.id === docId);
+  if (!doc || !doc.outputBytes) return;
+  const mime =
+    doc.source === 'pdf'
+      ? 'application/pdf'
+      : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  const res = await saveFile(doc.outputFilename, doc.outputBytes, mime);
+  doc.status = 'saved';
+  renderWorkflowGroups();
+  showToast(
+    res.method === 'folder'
+      ? `Saved to ${res.location}`
+      : `Saved to Downloads: ${res.location}`,
+    'success'
+  );
+}
+
+async function previewPdfDoc(docId) {
+  const doc = state.docs.find((d) => d.id === docId);
+  if (!doc) return;
   try {
     const project = getProject();
     const sigInfo = await getSignatureInfo(project);
-    if (!item.analysis) {
+    if (!doc.analysis) {
       showToast('Detecting signature anchor…');
-      item.analysis = await analyzePdfForSigning({
-        pdfBytes: item.bytes,
-        jobType: item.userType,
+      doc.analysis = await analyzePdfForSigning({
+        pdfBytes: doc.bytes,
+        jobType: doc.userType,
         sigInfo,
         projectConfig: project,
       });
     }
     await openPdfAdjustModal({
-      title: item.outputFilename,
-      pdfBytes: item.bytes,
-      analysis: item.analysis,
+      title: doc.outputFilename,
+      pdfBytes: doc.bytes,
+      analysis: doc.analysis,
       sigInfo,
       onSavePlacements: (placements) => {
-        item.customPlacements = placements;
+        doc.customPlacements = placements;
         showToast('Signature placement updated.', 'success');
       },
     });
@@ -529,8 +995,45 @@ async function previewPdfItem(id) {
   }
 }
 
+async function previewDocxCard(docId) {
+  const doc = state.docs.find((d) => d.id === docId);
+  if (!doc || !doc.outputBytes) return;
+  const stage = doc.status === 'draftReady' || doc.status === 'waitingRef' ? 1 : 2;
+  const inspected = doc.inspected || (await inspectCoverLetterDocx(doc.outputBytes));
+  await openDocxPreviewModal({
+    filename: doc.outputFilename,
+    docxBytes: doc.outputBytes,
+    inspected,
+    stage,
+  });
+}
+
+async function removeDocCard(docId) {
+  const doc = state.docs.find((d) => d.id === docId);
+  if (doc?.queueId && doc.status !== 'saved') {
+    await deleteQueueItem(doc.queueId);
+    state.queue = await listQueue(getProject().projectId);
+    renderQueue();
+  }
+  state.docs = state.docs.filter((d) => d.id !== docId);
+  renderWorkflowGroups();
+}
+
+async function processGroupReady(isPdfGroup) {
+  const targets = state.docs.filter(
+    (d) =>
+      (getFlowPathKey(d) === 'pdfSigning') === isPdfGroup &&
+      (d.status === 'ready' || d.status === 'error') &&
+      d.userType !== 'ignore' &&
+      d.userType !== 'unsure'
+  );
+  for (const d of targets) {
+    await runSingleDoc(d.id);
+  }
+}
+
 // ---------------------------------------------------------------------------
-// Rendering: Step 3 Queue Tab
+// Queue Tab (FIFO Batch Assignment)
 // ---------------------------------------------------------------------------
 
 function renderQueue() {
@@ -538,7 +1041,7 @@ function renderQueue() {
   $('#queue-count').textContent = state.queue.length;
   if (state.queue.length === 0) {
     el.innerHTML = `<div class="empty-state"><p>No drafts are waiting for a reference number.</p></div>`;
-    updateFlowline();
+    updateFlowlineSummary();
     return;
   }
 
@@ -555,10 +1058,10 @@ function renderQueue() {
             </div>
           </div>
           <div class="doc-actions">
-            <button type="button" class="btn btn-ghost btn-sm" data-qact="up" data-idx="${idx}" ${idx === 0 ? 'disabled' : ''} title="Move up">↑</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-qact="down" data-idx="${idx}" ${idx === state.queue.length - 1 ? 'disabled' : ''} title="Move down">↓</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-qact="up" data-idx="${idx}" ${idx === 0 ? 'disabled' : ''}>↑</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-qact="down" data-idx="${idx}" ${idx === state.queue.length - 1 ? 'disabled' : ''}>↓</button>
             <button type="button" class="btn btn-secondary btn-sm" data-qact="dl" data-id="${q.id}">Save draft</button>
-            <button type="button" class="btn btn-danger-ghost btn-sm" data-qact="rm" data-id="${q.id}" title="Remove">✕</button>
+            <button type="button" class="btn btn-danger-ghost btn-sm" data-qact="rm" data-id="${q.id}">✕</button>
           </div>
         </div>
       </div>`
@@ -586,13 +1089,15 @@ function renderQueue() {
   );
   el.querySelectorAll('[data-qact="rm"]').forEach((btn) =>
     btn.addEventListener('click', async () => {
-      await deleteQueueItem(btn.dataset.id);
+      const qid = btn.dataset.id;
+      await deleteQueueItem(qid);
+      state.docs = state.docs.filter((d) => d.queueId !== qid);
       state.queue = await listQueue(getProject().projectId);
       renderQueue();
+      renderWorkflowGroups();
     })
   );
-
-  updateFlowline();
+  updateFlowlineSummary();
 }
 
 async function moveQueueItem(idx, delta) {
@@ -606,520 +1111,67 @@ async function moveQueueItem(idx, delta) {
   renderQueue();
 }
 
-// ---------------------------------------------------------------------------
-// Rendering: Step 4 Ready to Save (compact + expandable Details)
-// ---------------------------------------------------------------------------
-
-function renderResults() {
-  const panel = $('#results-panel');
-  const list = $('#results-list');
-  panel.hidden = state.results.length === 0;
-  if (state.results.length === 0) {
-    list.innerHTML = '';
-    updateFlowline();
-    return;
-  }
-
-  list.innerHTML = state.results
-    .map((r) => {
-      const stagePill =
-        r.stage === 1
-          ? '<span class="mini-stage stage-queue">Draft · In Queue</span>'
-          : r.stage === 2
-            ? '<span class="mini-stage stage-done">Final · Ready</span>'
-            : '<span class="mini-stage stage-done">Signed · Ready</span>';
-
-      return `
-      <div class="doc-row">
-        <div class="doc-main">
-          <div class="doc-title-col">
-            <div class="doc-name">${escapeHtml(r.filename)}</div>
-            <div class="doc-meta-line">
-              ${stagePill}
-              <span class="status-badge ${r.passed ? 'status-safe' : 'status-warn'}">${r.passed ? '✓ Passed' : '! Check'}</span>
-              <span>${escapeHtml(r.summary)}</span>
-            </div>
-          </div>
-          <div class="doc-actions">
-            ${
-              r.kind === 'docx'
-                ? `<button type="button" class="btn btn-secondary btn-sm" data-ract="preview" data-id="${r.id}">Preview</button>`
-                : ''
-            }
-            <button type="button" class="btn btn-primary btn-sm" data-ract="save" data-id="${r.id}">Save</button>
-          </div>
-        </div>
-        <details class="details-toggle">
-          <summary>Details &amp; checks ▾</summary>
-          <div class="details-body">
-            ${
-              r.stage === 2
-                ? `<div class="word-note">To make the PDF, open this <code>.docx</code> in Microsoft Word → <strong>File &gt; Save As &gt; PDF</strong> (same filename).</div>`
-                : ''
-            }
-            <div class="checks-row">
-              ${r.checks
-                .map(
-                  (c) =>
-                    `<span class="status-badge ${c.ok ? 'status-safe' : 'status-warn'}" title="${escapeHtml(c.detail)}">${c.ok ? '✓' : '!'} ${escapeHtml(c.label)}</span>`
-                )
-                .join('')}
-            </div>
-          </div>
-        </details>
-      </div>`;
-    })
-    .join('');
-
-  list.querySelectorAll('[data-ract="save"]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      const r = state.results.find((x) => x.id === btn.dataset.id);
-      if (!r) return;
-      const mime =
-        r.kind === 'pdf'
-          ? 'application/pdf'
-          : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-      const res = await saveFile(r.filename, r.bytes, mime);
-      showToast(
-        res.method === 'folder'
-          ? `Saved to ${res.location}`
-          : `Saved to Downloads: ${res.location}`,
-        'success'
-      );
-    })
-  );
-
-  list.querySelectorAll('[data-ract="preview"]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      const r = state.results.find((x) => x.id === btn.dataset.id);
-      if (!r) return;
-      await openDocxPreviewModal({
-        filename: r.filename,
-        docxBytes: r.bytes,
-        inspected: r.inspected,
-        stage: r.stage,
-      });
-    })
-  );
-
-  updateFlowline();
-}
-
-// ---------------------------------------------------------------------------
-// Processing Pipeline
-// ---------------------------------------------------------------------------
-
-async function processReadyItems() {
-  const project = getProject();
-  const readyItems = state.items.filter(
-    (i) =>
-      (i.status === 'ready' || i.status === 'error') &&
-      i.userType !== 'ignore' &&
-      i.userType !== 'unsure'
-  );
-  if (readyItems.length === 0) return;
-
-  const btn = $('#btn-process-all');
-  btn.disabled = true;
-  const total = readyItems.length;
-  let completed = 0;
-  let succeeded = 0;
-  let failed = 0;
-
-  const stage2Requests = [];
-  const remaining = [];
-
-  for (const item of state.items) {
-    if (!readyItems.includes(item)) {
-      remaining.push(item);
-      continue;
-    }
-
-    completed++;
-    btn.textContent = `Processing ${completed}/${total}…`;
-    item.status = 'processing';
-    item.errorMessage = '';
-    item.progressPct = 10;
-    item.progressLabel = 'Starting…';
-    renderItems();
-
-    try {
-      if (item.userType === 'coverLetterStage1') {
-        item.progressPct = 35;
-        item.progressLabel = 'Updating cover letter .docx…';
-        renderItems();
-
-        const templateBytes = await getTemplateBytes(project);
-        const draft = await createStage1Draft({
-          templateBytes,
-          title: item.title || item.inputName,
-          issueDate: item.issueDate || null,
-          projectConfig: project,
-        });
-        item.progressPct = 80;
-        item.progressLabel = 'Checking & queueing…';
-        renderItems();
-
-        const inspected = await inspectCoverLetterDocx(draft.bytes);
-        const outName = item.outputFilename || draft.filename;
-        const qa = checkCoverLetter({
-          stage: 1,
-          filename: outName,
-          inspected,
-          expectedRef: project.coverLetter.refPlaceholder,
-        });
-
-        await addQueueItem({
-          projectId: project.projectId,
-          title: draft.meta.reTitle,
-          issueDate: draft.meta.issueDate,
-          issueDateDisplay: draft.meta.dateDisplay,
-          filename: outName,
-          docxBytes: draft.bytes,
-        });
-        await addHistoryEntry({
-          timestampHkt: getHktDateParts().isoHkt,
-          projectId: project.projectId,
-          jobType: 'coverLetterStage1',
-          inputName: item.inputName,
-          inputHash: await sha256Hex(draft.bytes),
-          outputName: outName,
-          refUsed: draft.meta.ourRef,
-          manualOverride: item.manualOverride,
-        });
-
-        state.results.unshift({
-          id: generateId(),
-          kind: 'docx',
-          stage: 1,
-          filename: outName,
-          bytes: draft.bytes,
-          inspected,
-          passed: qa.passed,
-          checks: qa.checks,
-          summary: draft.meta.ourRef,
-        });
-        item.progressPct = 100;
-        item.status = 'done';
-        succeeded++;
-        renderResults();
-      } else if (item.userType === 'coverLetterCombined') {
-        item.progressPct = 30;
-        item.progressLabel = 'Building Stage 1 draft…';
-        renderItems();
-
-        const templateBytes = await getTemplateBytes(project);
-        const draft = await createStage1Draft({
-          templateBytes,
-          title: item.title,
-          issueDate: item.issueDate || null,
-          projectConfig: project,
-        });
-        item.progressPct = 65;
-        item.progressLabel = `Applying ref #${item.refNumber}…`;
-        renderItems();
-
-        const finalDoc = await applyStage2Ref({
-          draftBytes: draft.bytes,
-          refNumber: item.refNumber,
-          draftFilename: item.outputFilename || draft.filename,
-          projectConfig: project,
-        });
-        const inspected = await inspectCoverLetterDocx(finalDoc.bytes);
-        const qa = checkCoverLetter({
-          stage: 2,
-          filename: finalDoc.filename,
-          inspected,
-          expectedRef: finalDoc.meta.ourRef,
-        });
-        await addHistoryEntry({
-          timestampHkt: getHktDateParts().isoHkt,
-          projectId: project.projectId,
-          jobType: 'coverLetterCombined',
-          inputName: item.inputName,
-          inputHash: await sha256Hex(finalDoc.bytes),
-          outputName: finalDoc.filename,
-          refUsed: finalDoc.meta.ourRef,
-          manualOverride: item.manualOverride,
-        });
-
-        state.results.unshift({
-          id: generateId(),
-          kind: 'docx',
-          stage: 2,
-          filename: finalDoc.filename,
-          bytes: finalDoc.bytes,
-          inspected,
-          passed: qa.passed,
-          checks: qa.checks,
-          summary: finalDoc.meta.ourRef,
-        });
-        item.progressPct = 100;
-        item.status = 'done';
-        succeeded++;
-        renderResults();
-      } else if (item.userType === 'coverLetterStage2') {
-        item.progressPct = 100;
-        item.status = 'done';
-        stage2Requests.push(item);
-      } else if (['designDrawing', 'checkCert', 'iceCert'].includes(item.userType)) {
-        item.progressPct = 12;
-        item.progressLabel = 'Detecting signature anchor…';
-        renderItems();
-
-        const sigInfo = await getSignatureInfo(project);
-        const analysis =
-          item.analysis ||
-          (await analyzePdfForSigning({
-            pdfBytes: item.bytes,
-            jobType: item.userType,
-            sigInfo,
-            projectConfig: project,
-          }));
-
-        const placements =
-          item.customPlacements ||
-          analysis.pages.map((p) => ({
-            pageNumber: p.pageNumber,
-            shouldSign: p.placement.shouldSign,
-            xPt: p.placement.xPt,
-            yPt: p.placement.yPt,
-            widthPt: p.placement.widthPt,
-            heightPt: p.placement.heightPt,
-            likelyAlreadySigned: p.placement.likelyAlreadySigned,
-          }));
-
-        const flagged = placements.filter((pl) => pl.shouldSign && pl.likelyAlreadySigned);
-        if (flagged.length > 0 && !item.customPlacements) {
-          const proceed = window.confirm(
-            `"${item.inputName}" appears to already have dark ink in the signature spot on page ${flagged
-              .map((f) => f.pageNumber)
-              .join(', ')}.\n\nClick OK to sign anyway, or Cancel to adjust.`
-          );
-          if (!proceed) {
-            item.analysis = analysis;
-            item.status = 'ready';
-            item.progressPct = 0;
-            item.progressLabel = '';
-            remaining.push(item);
-            renderItems();
-            continue;
-          }
-        }
-
-        const outFilename = ensurePdfExtension(item.outputFilename || item.inputName);
-        const signed = await signAndFlattenPdf({
-          pdfBytes: item.bytes,
-          sigInfo,
-          placements,
-          dpi: analysis.dpi,
-          onProgress: ({ page, total: totalPages }) => {
-            item.progressPct = 15 + Math.round((page / totalPages) * 75);
-            item.progressLabel = `Signing page ${page}/${totalPages}…`;
-            renderItems();
-          },
-        });
-        item.progressPct = 94;
-        item.progressLabel = 'Checking output PDF…';
-        renderItems();
-
-        const qa = await checkSignedPdf({
-          inputFilename: item.inputName,
-          outputFilename: outFilename,
-          expectedPages: analysis.pages,
-          outputBytes: signed.bytes,
-        });
-
-        await addHistoryEntry({
-          timestampHkt: getHktDateParts().isoHkt,
-          projectId: project.projectId,
-          jobType: item.userType,
-          inputName: item.inputName,
-          inputHash: item.hash,
-          outputName: outFilename,
-          manualOverride: item.manualOverride,
-          notes: `${signed.pageCount}p @ ${signed.dpi} DPI`,
-        });
-
-        const signedCount = placements.filter((p) => p.shouldSign).length;
-        state.results.unshift({
-          id: generateId(),
-          kind: 'pdf',
-          filename: outFilename,
-          bytes: signed.bytes,
-          passed: qa.passed,
-          checks: qa.checks,
-          summary: `${signedCount}/${signed.pageCount}p · ${signed.dpi} DPI`,
-        });
-        item.progressPct = 100;
-        item.status = 'done';
-        succeeded++;
-        renderResults();
-      }
-    } catch (err) {
-      failed++;
-      item.status = 'error';
-      item.progressPct = 0;
-      item.progressLabel = '';
-      item.errorMessage = err.message || 'Unknown error';
-      showToast(`${item.inputName}: ${item.errorMessage}`, 'error', 6000);
-      remaining.push(item);
-      renderItems();
-    }
-  }
-
-  state.items = remaining;
-  state.queue = await listQueue(project.projectId);
-  state.history = await listHistory(project.projectId);
-  btn.textContent = 'Process ready';
-  renderItems();
-  renderQueue();
-  renderResults();
-
-  if (succeeded > 0 || failed > 0) {
-    showToast(
-      failed > 0
-        ? `Batch finished: ${succeeded} done, ${failed} failed (check red row above).`
-        : `Done! Processed ${succeeded} item${succeeded === 1 ? '' : 's'}.`,
-      failed > 0 ? 'error' : 'success',
-      4500
-    );
-  }
-
-  if (stage2Requests.length > 0) {
-    const allRefNums = stage2Requests.flatMap((r) => r.refNumbers || []);
-    openAssignConfirmation(allRefNums);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Stage 2 FIFO Assignment Confirmation Modal
-// ---------------------------------------------------------------------------
-
 function openAssignConfirmation(refNumbers) {
   if (state.queue.length === 0) {
     showToast('No cover-letter drafts are waiting for a reference number.', 'error');
     return;
   }
-  if (!refNumbers || refNumbers.length === 0) {
-    showToast('Please enter at least one valid reference number.', 'error');
-    return;
-  }
-
   const pairCount = Math.min(state.queue.length, refNumbers.length);
   const pairs = [];
   for (let i = 0; i < pairCount; i++) {
-    pairs.push({
-      queueItem: state.queue[i],
-      refNumber: refNumbers[i],
-    });
+    pairs.push({ queueItem: state.queue[i], refNumber: refNumbers[i] });
   }
   const unused = refNumbers.slice(pairCount);
-  const remainingCount = state.queue.length - pairCount;
+  state.pendingAssign = { pairs, unused };
 
-  state.pendingAssign = { pairs, unused, remainingCount };
-
-  const body = $('#assign-modal-body');
-  body.innerHTML = `
+  $('#assign-modal-body').innerHTML = `
     <div class="table-wrap">
       <table>
-        <thead>
-          <tr><th>FIFO</th><th>Reference #</th><th>Draft Title</th><th>Issue Date</th></tr>
-        </thead>
+        <thead><tr><th>FIFO</th><th>Reference #</th><th>Draft Title</th></tr></thead>
         <tbody>
           ${pairs
             .map(
-              (p, i) => `
-            <tr>
-              <td>#${i + 1}</td>
-              <td><code>${escapeHtml(getProject().coverLetter.refFinalFormat.replace('{number}', p.refNumber))}</code></td>
-              <td>${escapeHtml(p.queueItem.title)}</td>
-              <td>${escapeHtml(p.queueItem.issueDateDisplay || p.queueItem.issueDate)}</td>
-            </tr>`
+              (p, i) => `<tr><td>#${i + 1}</td><td><code>${escapeHtml(getProject().coverLetter.refFinalFormat.replace('{number}', p.refNumber))}</code></td><td>${escapeHtml(p.queueItem.title)}</td></tr>`
             )
             .join('')}
         </tbody>
       </table>
     </div>
-    ${
-      unused.length > 0
-        ? `<div class="inline-warning" style="margin-top:10px;">Unused reference number(s): <code>${escapeHtml(unused.join(', '))}</code></div>`
-        : ''
-    }
-    ${
-      remainingCount > 0
-        ? `<p class="muted small" style="margin-top:10px;">${remainingCount} draft(s) will remain in the queue.</p>`
-        : ''
-    }
+    ${unused.length ? `<div class="inline-warning" style="margin-top:10px;">Unused ref(s): <code>${escapeHtml(unused.join(', '))}</code></div>` : ''}
   `;
-
   $('#assign-modal').hidden = false;
 }
 
 async function confirmAssignStage2() {
   if (!state.pendingAssign) return;
-  const project = getProject();
-  const { pairs, unused } = state.pendingAssign;
+  const { pairs } = state.pendingAssign;
   state.pendingAssign = null;
   $('#assign-modal').hidden = true;
 
   for (const pair of pairs) {
-    try {
-      const finalDoc = await applyStage2Ref({
+    let doc = state.docs.find((d) => d.queueId === pair.queueItem.id);
+    if (!doc) {
+      doc = {
+        id: `qdoc-${pair.queueItem.id}`,
+        queueId: pair.queueItem.id,
+        source: 'text',
+        inputName: pair.queueItem.title,
+        title: pair.queueItem.title,
+        outputFilename: pair.queueItem.filename,
         draftBytes: pair.queueItem.docxBytes,
-        refNumber: pair.refNumber,
-        draftFilename: pair.queueItem.filename,
-        projectConfig: project,
-      });
-      const inspected = await inspectCoverLetterDocx(finalDoc.bytes);
-      const qa = checkCoverLetter({
-        stage: 2,
-        filename: finalDoc.filename,
-        inspected,
-        expectedRef: finalDoc.meta.ourRef,
-      });
-      await deleteQueueItem(pair.queueItem.id);
-      await addHistoryEntry({
-        timestampHkt: getHktDateParts().isoHkt,
-        projectId: project.projectId,
-        jobType: 'coverLetterStage2',
-        inputName: pair.queueItem.filename,
-        inputHash: await sha256Hex(finalDoc.bytes),
-        outputName: finalDoc.filename,
-        refUsed: finalDoc.meta.ourRef,
-      });
-
-      state.results.unshift({
-        id: generateId(),
-        kind: 'docx',
-        stage: 2,
-        filename: finalDoc.filename,
-        bytes: finalDoc.bytes,
-        inspected,
-        passed: qa.passed,
-        checks: qa.checks,
-        summary: finalDoc.meta.ourRef,
-      });
-    } catch (err) {
-      showToast(`Failed ${pair.queueItem.filename}: ${err.message}`, 'error');
+        userType: 'coverLetterStage1',
+        status: 'waitingRef',
+      };
+      state.docs.push(doc);
     }
+    await applyInlineStage2(doc.id, pair.refNumber);
   }
-
-  state.queue = await listQueue(project.projectId);
-  state.history = await listHistory(project.projectId);
   $('#quick-ref-input').value = '';
-  renderQueue();
-  renderResults();
   switchView('workflow');
-  if (unused.length > 0) {
-    showToast(`Done. Unused refs: ${unused.join(', ')}`, 'default', 5000);
-  } else {
-    showToast(`Generated ${pairs.length} final cover letter(s).`, 'success');
-  }
 }
 
 // ---------------------------------------------------------------------------
-// History Tab
+// History & Setup Tabs
 // ---------------------------------------------------------------------------
 
 async function refreshHistoryView() {
@@ -1134,8 +1186,7 @@ function renderHistoryTable(query) {
         (h) =>
           (h.inputName || '').toLowerCase().includes(q) ||
           (h.outputName || '').toLowerCase().includes(q) ||
-          (h.refUsed || '').toLowerCase().includes(q) ||
-          (h.jobType || '').toLowerCase().includes(q)
+          (h.refUsed || '').toLowerCase().includes(q)
       )
     : state.history;
 
@@ -1144,33 +1195,25 @@ function renderHistoryTable(query) {
     wrap.innerHTML = `<div class="empty-state"><p>No matching history records.</p></div>`;
     return;
   }
-
   wrap.innerHTML = `
     <table>
-      <thead>
-        <tr><th>Time (HKT)</th><th>Job</th><th>Output</th><th>Ref</th><th>Hash</th></tr>
-      </thead>
+      <thead><tr><th>Time (HKT)</th><th>Job</th><th>Output</th><th>Ref</th><th>Hash</th></tr></thead>
       <tbody>
         ${rows
           .map(
-            (r) => `
-          <tr>
-            <td style="white-space:nowrap;">${escapeHtml(r.timestampHkt)}</td>
-            <td>${escapeHtml(r.jobType)}${r.manualOverride ? ' <span class="status-badge status-warn">manual</span>' : ''}</td>
-            <td><code>${escapeHtml(r.outputName)}</code></td>
-            <td>${escapeHtml(r.refUsed || '—')}</td>
-            <td><code>${escapeHtml((r.inputHash || '').slice(0, 10))}</code></td>
-          </tr>`
+            (r) => `<tr>
+              <td style="white-space:nowrap;">${escapeHtml(r.timestampHkt)}</td>
+              <td>${escapeHtml(r.jobType)}</td>
+              <td><code>${escapeHtml(r.outputName)}</code></td>
+              <td>${escapeHtml(r.refUsed || '—')}</td>
+              <td><code>${escapeHtml((r.inputHash || '').slice(0, 10))}</code></td>
+            </tr>`
           )
           .join('')}
       </tbody>
     </table>
   `;
 }
-
-// ---------------------------------------------------------------------------
-// Setup Tab
-// ---------------------------------------------------------------------------
 
 function switchSettingsTab(tab) {
   document.querySelectorAll('.tab-btn').forEach((b) =>
@@ -1189,20 +1232,18 @@ function renderSettingsTabs() {
   $('#tab-pack').innerHTML = `
     <div class="settings-card">
       <strong>Save location</strong>
-      <p class="muted small">Default: clicking <strong>Save</strong> downloads directly to your PC's <strong>Downloads</strong> folder (no popup dialog).</p>
+      <p class="muted small">Default: clicking <strong>Save</strong> downloads straight to your PC <strong>Downloads</strong> folder.</p>
       <div class="btn-group">
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-pick-folder">${folderName ? `Using folder: ${escapeHtml(folderName)}` : 'Choose custom folder (optional)…'}</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-pick-folder">${folderName ? `Folder: ${escapeHtml(folderName)}` : 'Choose custom folder (optional)…'}</button>
         ${folderName ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-reset-folder">Reset to Downloads</button>` : ''}
       </div>
     </div>
     <div class="settings-card">
       <strong>Import Setup Pack (.zip)</strong>
-      <p class="muted small">Loads your project settings, <code>cover-letter-template.docx</code>, and <code>wil.png</code> into this browser only.</p>
       <input id="inp-setup-pack" type="file" accept=".zip" class="input" />
     </div>
     <div class="settings-card">
       <strong>Full Backup &amp; Restore</strong>
-      <p class="muted small">Save or restore your templates, signature, pending queue, and history metadata as one <code>.zip</code>.</p>
       <div class="btn-group">
         <button type="button" class="btn btn-primary btn-sm" id="btn-export-backup">Export backup (.zip)</button>
         <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
@@ -1216,7 +1257,7 @@ function renderSettingsTabs() {
   $('#btn-pick-folder').addEventListener('click', async () => {
     try {
       const name = await pickOutputDirectory();
-      showToast(`Outputs will save directly to "${name}".`, 'success');
+      showToast(`Outputs will save to "${name}".`, 'success');
       renderSettingsTabs();
     } catch (err) {
       showToast(err.message, 'error');
@@ -1226,50 +1267,36 @@ function renderSettingsTabs() {
   if (resetBtn) {
     resetBtn.addEventListener('click', () => {
       clearOutputDirectory();
-      showToast('Save location reset to Downloads folder.', 'success');
+      showToast('Reset to Downloads folder.', 'success');
       renderSettingsTabs();
     });
   }
-
   $('#inp-setup-pack').addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (!file) return;
     try {
-      const res = await importSetupPack(file);
+      await importSetupPack(file);
       state.sigCache.clear();
       await reloadProjectsAndState();
-      showToast(
-        `Loaded project(s): ${res.importedProjects.join(', ')}${res.migratedQueueCount ? ` (+${res.migratedQueueCount} queued draft)` : ''}`,
-        'success',
-        5000
-      );
+      showToast('Setup pack loaded!', 'success');
       switchView('workflow');
     } catch (err) {
       showToast(err.message, 'error', 6000);
     }
   });
-
   $('#btn-export-backup').addEventListener('click', async () => {
-    try {
-      const { blob, filename } = await exportFullBackupBlob();
-      triggerBrowserDownload(blob, filename);
-      showToast(`Backup saved: ${filename}`, 'success');
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
+    const { blob, filename } = await exportFullBackupBlob();
+    triggerBrowserDownload(blob, filename);
+    showToast(`Backup saved: ${filename}`, 'success');
   });
-
   $('#inp-restore-backup').addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (!file) return;
     try {
-      const res = await restoreFullBackup(file);
+      await restoreFullBackup(file);
       state.sigCache.clear();
       await reloadProjectsAndState();
-      showToast(
-        `Restored ${res.projectsCount ?? 1} project(s), ${res.queueCount ?? 0} draft(s), ${res.historyCount ?? 0} history record(s).`,
-        'success'
-      );
+      showToast('Backup restored!', 'success');
       switchView('workflow');
     } catch (err) {
       showToast(err.message, 'error', 6000);
@@ -1279,7 +1306,6 @@ function renderSettingsTabs() {
   $('#tab-builder').innerHTML = `
     <div class="settings-card">
       <strong>Load template &amp; signature directly</strong>
-      <p class="muted small">Select your local <code>cover-letter-template.docx</code> and <code>wil.png</code>. Saves them privately in this browser and downloads a backup <code>anderson-setup-pack.zip</code>.</p>
       <div class="form-grid">
         <div class="form-field">
           <label class="field-label" for="bld-template">Cover letter template (.docx)</label>
@@ -1300,26 +1326,20 @@ function renderSettingsTabs() {
     const tplFile = $('#bld-template').files[0];
     const sigFile = $('#bld-sig').files[0];
     if (!tplFile || !sigFile) {
-      showToast('Please select both the .docx template and .png signature.', 'error');
+      showToast('Please select both .docx and .png files.', 'error');
       return;
     }
-    try {
-      const tplBytes = new Uint8Array(await tplFile.arrayBuffer());
-      const sigBytes = new Uint8Array(await sigFile.arrayBuffer());
-      const packBlob = await buildSetupPackBlob({
-        projectConfig: DEFAULT_ANDERSON_PROJECT,
-        templateBytes: tplBytes,
-        signatureBytes: sigBytes,
-      });
-      await importSetupPack(packBlob);
-      triggerBrowserDownload(packBlob, 'anderson-setup-pack.zip');
-      state.sigCache.clear();
-      await reloadProjectsAndState();
-      showToast('Setup complete! Backup saved to Downloads.', 'success', 5000);
-      switchView('workflow');
-    } catch (err) {
-      showToast(err.message, 'error', 6000);
-    }
+    const packBlob = await buildSetupPackBlob({
+      projectConfig: DEFAULT_ANDERSON_PROJECT,
+      templateBytes: new Uint8Array(await tplFile.arrayBuffer()),
+      signatureBytes: new Uint8Array(await sigFile.arrayBuffer()),
+    });
+    await importSetupPack(packBlob);
+    triggerBrowserDownload(packBlob, 'anderson-setup-pack.zip');
+    state.sigCache.clear();
+    await reloadProjectsAndState();
+    showToast('Setup complete!', 'success');
+    switchView('workflow');
   });
 
   $('#tab-project').innerHTML = `
@@ -1339,24 +1359,11 @@ function renderSettingsTabs() {
           <input id="cfg-cert-dpi" type="number" class="input" value="${project.signing.checkCert.flattenDpi}" />
         </div>
       </div>
-      <div class="form-field">
-        <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
-          <input id="cfg-fix-space" type="checkbox" ${project.coverLetter.fixTitleSpacing ? 'checked' : ''} />
-          Auto-fix missing spaces in titles (e.g. "atPWCL" → "at PWCL")
-        </label>
-      </div>
-      <div class="form-field">
-        <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
-          <input id="cfg-combined" type="checkbox" ${project.coverLetter.allowCombinedTitleAndRef !== false ? 'checked' : ''} />
-          Allow one-step Stage 1 → Stage 2 ("Title | Ref")
-        </label>
-      </div>
       <div class="btn-group">
         <button type="button" class="btn btn-primary btn-sm" id="btn-save-cfg">Save settings</button>
       </div>
     </div>
   `;
-
   $('#btn-save-cfg').addEventListener('click', async () => {
     const updated = structuredClone(project);
     updated.coverLetter.refPlaceholder = $('#cfg-ref-ph').value.trim() || updated.coverLetter.refPlaceholder;
@@ -1364,34 +1371,26 @@ function renderSettingsTabs() {
     const certDpi = Number($('#cfg-cert-dpi').value) || 300;
     updated.signing.checkCert.flattenDpi = certDpi;
     updated.signing.iceCert.flattenDpi = certDpi;
-    updated.coverLetter.fixTitleSpacing = $('#cfg-fix-space').checked;
-    updated.coverLetter.allowCombinedTitleAndRef = $('#cfg-combined').checked;
     await saveProject(updated);
     await reloadProjectsAndState();
-    showToast('Project settings saved.', 'success');
+    showToast('Settings saved.', 'success');
   });
 }
 
 // ---------------------------------------------------------------------------
-// Event Wiring
+// Events
 // ---------------------------------------------------------------------------
 
 function bindEvents() {
-  // Primary tabs
   document.querySelectorAll('.nav-tab').forEach((btn) =>
     btn.addEventListener('click', () => switchView(btn.dataset.view))
   );
-  // Flowline shortcuts
   document.querySelectorAll('.flow-step').forEach((btn) =>
     btn.addEventListener('click', () => switchView(btn.dataset.flowTarget || 'workflow'))
   );
-
-  // Setup sub-tabs
   document.querySelectorAll('.tab-btn').forEach((btn) =>
     btn.addEventListener('click', () => switchSettingsTab(btn.dataset.tab))
   );
-
-  // Setup banner quick buttons
   $('#btn-banner-import').addEventListener('click', () => {
     switchView('setup');
     switchSettingsTab('pack');
@@ -1401,7 +1400,6 @@ function bindEvents() {
     switchSettingsTab('builder');
   });
 
-  // Dropzone
   const dropzone = $('#dropzone');
   const fileInput = $('#file-input');
   dropzone.addEventListener('click', () => fileInput.click());
@@ -1429,23 +1427,27 @@ function bindEvents() {
   });
 
   $('#btn-add-text').addEventListener('click', handlePastedText);
-  $('#btn-process-all').addEventListener('click', processReadyItems);
-  $('#btn-clear-items').addEventListener('click', () => {
-    state.items = [];
-    renderItems();
-  });
+  $('#btn-process-cover').addEventListener('click', () => processGroupReady(false));
+  $('#btn-process-pdf').addEventListener('click', () => processGroupReady(true));
 
-  $('#btn-clear-results').addEventListener('click', () => {
-    state.results = [];
-    renderResults();
+  $('#btn-clear-cover').addEventListener('click', () => {
+    state.docs = state.docs.filter((d) => getFlowPathKey(d) === 'pdfSigning' || d.status !== 'saved');
+    renderWorkflowGroups();
+  });
+  $('#btn-clear-pdf').addEventListener('click', () => {
+    state.docs = state.docs.filter((d) => getFlowPathKey(d) !== 'pdfSigning' || d.status !== 'saved');
+    renderWorkflowGroups();
   });
   $('#btn-download-zip').addEventListener('click', () => {
-    if (state.results.length === 0) return;
-    downloadBatchAsZip(state.results, `anderson-outputs-${getHktDateParts().yyyymmdd}.zip`);
-    showToast('Saved zip to Downloads.', 'success');
+    const outs = state.docs
+      .filter((d) => getFlowPathKey(d) === 'pdfSigning' && d.outputBytes && (d.status === 'readyToSave' || d.status === 'saved'))
+      .map((d) => ({ filename: d.outputFilename, bytes: d.outputBytes }));
+    if (outs.length) {
+      downloadBatchAsZip(outs, `anderson-signed-${getHktDateParts().yyyymmdd}.zip`);
+      showToast('Saved signed PDFs zip to Downloads.', 'success');
+    }
   });
 
-  // Queue assign
   $('#btn-assign-refs').addEventListener('click', () => {
     const exp = expandRefNumbers($('#quick-ref-input').value);
     if (!exp.ok) {
@@ -1464,19 +1466,21 @@ function bindEvents() {
   });
   $('#btn-assign-confirm').addEventListener('click', confirmAssignStage2);
 
-  // History export
   $('#history-search').addEventListener('input', (e) => renderHistoryTable(e.target.value));
   $('#btn-export-json').addEventListener('click', () => {
-    const blob = new Blob([JSON.stringify(state.history, null, 2)], { type: 'application/json' });
-    triggerBrowserDownload(blob, `anderson-history-${getHktDateParts().yyyymmdd}.json`);
-    showToast('History JSON saved to Downloads.', 'success');
+    triggerBrowserDownload(
+      new Blob([JSON.stringify(state.history, null, 2)], { type: 'application/json' }),
+      `anderson-history-${getHktDateParts().yyyymmdd}.json`
+    );
   });
   $('#btn-export-csv').addEventListener('click', () => {
-    const headers = ['timestampHkt', 'projectId', 'jobType', 'inputName', 'outputName', 'refUsed', 'inputHash', 'manualOverride'];
+    const headers = ['timestampHkt', 'projectId', 'jobType', 'inputName', 'outputName', 'refUsed', 'inputHash'];
     const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const csv = [headers.join(','), ...state.history.map((r) => headers.map((h) => esc(r[h])).join(','))].join('\n');
-    triggerBrowserDownload(new Blob([csv], { type: 'text/csv' }), `anderson-history-${getHktDateParts().yyyymmdd}.csv`);
-    showToast('History CSV saved to Downloads.', 'success');
+    triggerBrowserDownload(
+      new Blob([csv], { type: 'text/csv' }),
+      `anderson-history-${getHktDateParts().yyyymmdd}.csv`
+    );
   });
 
   $('#project-select').addEventListener('change', async (e) => {
