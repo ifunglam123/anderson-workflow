@@ -392,20 +392,44 @@ export function detectCheckCertAnchor({ textInfo, widthPt, heightPt, sigAspect, 
 export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ctx, scale, cfg }) {
   const lines = groupTextLines(textInfo.items, 6);
 
-  // Locate all "Cheung Yiu Sun" lines and all "Signed:" lines
-  const cheungLine = lines.find((l) => /cheung\s+yiu\s+sun/i.test(l.text));
+  // Locate all "Signed:" lines; ICE cert Part 2 second "Signed:" line is the Independent Checking Engineer
   const signedLines = lines.filter((l) => /signed\s*:/i.test(l.text));
-  // ICE cert: second "Signed:" line in Part 2 is the Independent Checking Engineer
   const targetSignedLine = signedLines.length >= 2 ? signedLines[1] : signedLines[0];
 
-  const cheungBounds = cheungLine
-    ? findPhraseBoundsOnLine(cheungLine, /cheung\s+yiu\s+sun/i) || {
-        x: cheungLine.x,
-        x1: cheungLine.x1,
-        y: cheungLine.y,
-        y1: cheungLine.y1,
-      }
+  // Exact bounds of the "Signed:" label and optional "Date:" label on that same line
+  const signedLabelBounds = targetSignedLine
+    ? findPhraseBoundsOnLine(targetSignedLine, /signed\s*:/i)
     : null;
+  const dateLabelBounds = targetSignedLine
+    ? findPhraseBoundsOnLine(targetSignedLine, /date\s*:/i)
+    : null;
+
+  // Locate "Cheung Yiu Sun" flexibly (handles extra spaces, NBSP, underscores, or split items)
+  const cheungRegex = /cheung[\s\u00a0_]*yiu[\s\u00a0_]*sun/i;
+  let cheungBounds = null;
+  const cheungLine = lines.find((l) => cheungRegex.test(l.text));
+  if (cheungLine) {
+    cheungBounds = findPhraseBoundsOnLine(cheungLine, cheungRegex);
+  }
+  if (!cheungBounds && targetSignedLine) {
+    // Fallback: look for individual items below targetSignedLine and left of Date:
+    const maxRight = dateLabelBounds ? dateLabelBounds.x : widthPt * 0.55;
+    const nameItems = textInfo.items.filter(
+      (it) =>
+        it.y > targetSignedLine.y &&
+        it.y < targetSignedLine.y + 80 &&
+        it.x < maxRight &&
+        /(cheung|yiu|sun)/i.test(it.str)
+    );
+    if (nameItems.length > 0) {
+      cheungBounds = {
+        x: Math.min(...nameItems.map((i) => i.x)),
+        x1: Math.max(...nameItems.map((i) => i.x1)),
+        y: Math.min(...nameItems.map((i) => i.y)),
+        y1: Math.max(...nameItems.map((i) => i.y1)),
+      };
+    }
+  }
 
   if (!cheungBounds && !targetSignedLine) {
     return {
@@ -420,12 +444,51 @@ export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ct
     };
   }
 
-  const centerXPt = cheungBounds
-    ? (cheungBounds.x + cheungBounds.x1) / 2
-    : targetSignedLine.x1 + 75;
-  const nameWidthPt = cheungBounds ? cheungBounds.x1 - cheungBounds.x : 76;
+  // Right boundary for the signature underline: ALWAYS stop BEFORE "Date:" (never spill past Date!)
+  const signedLeftPt = signedLabelBounds ? signedLabelBounds.x1 - 2 : (targetSignedLine ? targetSignedLine.x + 35 : 40);
+  const signedRightLimitPt = dateLabelBounds
+    ? dateLabelBounds.x - 10
+    : Math.min(widthPt * 0.5, signedLeftPt + 210);
 
-  // Target width: ~275 px @ 300 DPI (66 pt) or ~85-90% of printed name width
+  // Scan canvas ONLY in the "Signed: ________" slot (strictly left of "Date:")
+  let sigUnderline = null;
+  if (ctx && targetSignedLine) {
+    const region = {
+      x0: Math.max(0, signedLeftPt * scale),
+      y0: Math.max(0, (targetSignedLine.y - 6) * scale),
+      x1: Math.min(widthPt * scale, signedRightLimitPt * scale),
+      y1: Math.min(heightPt * scale, (targetSignedLine.y1 + 14) * scale),
+    };
+    const hLines = findHorizontalLines(ctx, region, 165, 45 * scale);
+    if (hLines.length > 0) {
+      if (cheungBounds) {
+        const nameMidPx = ((cheungBounds.x + cheungBounds.x1) / 2) * scale;
+        sigUnderline =
+          hLines
+            .filter((hl) => hl.x0 - 20 * scale <= nameMidPx && hl.x1 + 20 * scale >= nameMidPx)
+            .sort((a, b) => b.length - a.length)[0] ||
+          hLines.sort((a, b) => b.length - a.length)[0];
+      } else {
+        sigUnderline = hLines.sort((a, b) => b.length - a.length)[0];
+      }
+    }
+  }
+
+  // Compute safe horizontal center (NEVER use targetSignedLine.x1 + 75 — that lands past Date!)
+  let centerXPt;
+  let confidence = 'medium';
+  if (cheungBounds && (!dateLabelBounds || (cheungBounds.x + cheungBounds.x1) / 2 < dateLabelBounds.x)) {
+    centerXPt = (cheungBounds.x + cheungBounds.x1) / 2;
+    confidence = sigUnderline ? 'high' : 'medium';
+  } else if (sigUnderline) {
+    centerXPt = (sigUnderline.x0 + sigUnderline.x1) / 2 / scale;
+    confidence = 'high';
+  } else {
+    centerXPt = signedLeftPt + Math.min(80, Math.max(55, (signedRightLimitPt - signedLeftPt) * 0.45));
+    confidence = 'medium';
+  }
+
+  const nameWidthPt = cheungBounds ? cheungBounds.x1 - cheungBounds.x : 76;
   const defaultWidthPt = ((cfg?.widthPxAt300 ?? 275) / 300) * 72;
   const widthSig = cheungBounds
     ? Math.max(50, Math.min(82, nameWidthPt * 0.88))
@@ -433,28 +496,17 @@ export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ct
   const heightSig = widthSig * sigAspect;
   const gapPt = ((cfg?.gapAboveLinePxAt300 ?? 11) / 300) * 72; // ~2.64 pt
 
-  let lineYPt = targetSignedLine ? targetSignedLine.baselineY + 1 : cheungBounds.y - 6;
-  let confidence = 'medium';
+  const lineYPt = sigUnderline
+    ? sigUnderline.y / scale
+    : targetSignedLine
+      ? targetSignedLine.baselineY + 1
+      : cheungBounds.y - 6;
 
-  if (ctx && targetSignedLine) {
-    const region = {
-      x0: Math.max(0, (targetSignedLine.x - 10) * scale),
-      y0: Math.max(0, (targetSignedLine.y - 6) * scale),
-      x1: Math.min(widthPt * scale, (targetSignedLine.x1 + 260) * scale),
-      y1: Math.min(heightPt * scale, (targetSignedLine.y1 + 14) * scale),
-    };
-    const hLines = findHorizontalLines(ctx, region, 165, 50 * scale);
-    const centerPx = centerXPt * scale;
-    const match = hLines
-      .filter((hl) => hl.x0 - 30 * scale <= centerPx && hl.x1 + 30 * scale >= centerPx)
-      .sort((a, b) => b.length - a.length)[0];
-    if (match) {
-      lineYPt = match.y / scale;
-      confidence = 'high';
-    }
+  // Clamp xPt so signature NEVER overflows past the "Date:" label on the right
+  let xPt = centerXPt - widthSig / 2;
+  if (dateLabelBounds && xPt + widthSig > dateLabelBounds.x - 4) {
+    xPt = Math.max(signedLeftPt, dateLabelBounds.x - widthSig - 12);
   }
-
-  const xPt = centerXPt - widthSig / 2;
   const yPt = lineYPt - heightSig - gapPt;
   const density = ctx ? measureInkDensity(ctx, scale, { xPt, yPt, widthPt: widthSig, heightPt: heightSig }) : 0;
 
