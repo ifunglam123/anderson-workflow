@@ -387,110 +387,259 @@ export function detectCheckCertAnchor({ textInfo, widthPt, heightPt, sigAspect, 
 }
 
 /**
- * Detect Part 2 second "Signed:" underline and "Cheung Yiu Sun" midpoint on ICE Certificate (Page 1).
+ * Deduplicate horizontal line runs within `yTolPx` vertically, keeping the longest run per cluster.
+ * Fixes 0.7 pt duplicate strokes (e.g. below the contractor's Name: line on ICE certificates).
  */
-export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ctx, scale, cfg }) {
-  const lines = groupTextLines(textInfo.items, 6);
-
-  // Locate all "Signed:" lines; ICE cert Part 2 second "Signed:" line is the Independent Checking Engineer
-  const signedLines = lines.filter((l) => /signed\s*:/i.test(l.text));
-  const targetSignedLine = signedLines.length >= 2 ? signedLines[1] : signedLines[0];
-
-  // Exact bounds of the "Signed:" label and optional "Date:" label on that same line
-  const signedLabelBounds = targetSignedLine
-    ? findPhraseBoundsOnLine(targetSignedLine, /signed\s*:/i)
-    : null;
-  const dateLabelBounds = targetSignedLine
-    ? findPhraseBoundsOnLine(targetSignedLine, /date\s*:/i)
-    : null;
-
-  // Locate "Cheung Yiu Sun" flexibly (handles extra spaces, NBSP, underscores, or split items)
-  const cheungRegex = /cheung[\s\u00a0_]*yiu[\s\u00a0_]*sun/i;
-  let cheungBounds = null;
-  const cheungLine = lines.find((l) => cheungRegex.test(l.text));
-  if (cheungLine) {
-    cheungBounds = findPhraseBoundsOnLine(cheungLine, cheungRegex);
-  }
-  if (!cheungBounds && targetSignedLine) {
-    // Fallback: look for individual items below targetSignedLine and left of Date:
-    const maxRight = dateLabelBounds ? dateLabelBounds.x : widthPt * 0.55;
-    const nameItems = textInfo.items.filter(
-      (it) =>
-        it.y > targetSignedLine.y &&
-        it.y < targetSignedLine.y + 80 &&
-        it.x < maxRight &&
-        /(cheung|yiu|sun)/i.test(it.str)
-    );
-    if (nameItems.length > 0) {
-      cheungBounds = {
-        x: Math.min(...nameItems.map((i) => i.x)),
-        x1: Math.max(...nameItems.map((i) => i.x1)),
-        y: Math.min(...nameItems.map((i) => i.y)),
-        y1: Math.max(...nameItems.map((i) => i.y1)),
-      };
+export function dedupeHorizontalLines(lines, yTolPx) {
+  if (!lines || lines.length === 0) return [];
+  const sorted = [...lines].sort((a, b) => a.y - b.y || b.length - a.length);
+  const clusters = [];
+  for (const line of sorted) {
+    const existing = clusters.find((c) => Math.abs(c.refY - line.y) <= yTolPx);
+    if (existing) {
+      if (line.length > existing.best.length) {
+        existing.best = line;
+      }
+      existing.refY = (existing.refY * existing.count + line.y) / (existing.count + 1);
+      existing.count++;
+    } else {
+      clusters.push({ refY: line.y, count: 1, best: line });
     }
   }
+  return clusters.map((c) => c.best).sort((a, b) => a.y - b.y);
+}
 
-  if (!cheungBounds && !targetSignedLine) {
-    return {
-      shouldSign: true,
-      xPt: widthPt * 0.25,
-      yPt: heightPt * 0.72,
-      widthPt: 66,
-      heightPt: 66 * sigAspect,
-      confidence: 'low',
-      inkDensity: 0,
-      reason: 'Could not detect Part 2 ICE signature block — place manually in preview.',
-    };
-  }
+/**
+ * Strip leading/trailing underscores and whitespace from a text item and return letter-only bounds.
+ */
+function stripItemLetterBounds(item) {
+  const raw = item.str || '';
+  const leadLen = raw.search(/[^\s\u00a0_]/);
+  if (leadLen === -1) return null;
+  const trailMatch = raw.match(/[\s\u00a0_]*$/);
+  const trailLen = trailMatch ? trailMatch[0].length : 0;
+  const clean = raw.slice(leadLen, raw.length - trailLen);
+  if (!clean) return null;
+  const charW = (item.width ?? (item.x1 - item.x)) / Math.max(1, raw.length);
+  return {
+    text: clean,
+    x: item.x + leadLen * charW,
+    x1: item.x1 - trailLen * charW,
+    y: item.y,
+    y1: item.y1,
+  };
+}
 
-  // Right boundary for the signature underline: ALWAYS stop BEFORE "Date:" (never spill past Date!)
-  const signedLeftPt = signedLabelBounds ? signedLabelBounds.x1 - 2 : (targetSignedLine ? targetSignedLine.x + 35 : 40);
-  const signedRightLimitPt = dateLabelBounds
-    ? dateLabelBounds.x - 10
-    : Math.min(widthPt * 0.5, signedLeftPt + 210);
+/**
+ * Extract letter-only bounds for "Cheung Yiu Sun" word-by-word from a line's items.
+ * Handles split items like "_______Cheung", "Yiu", "Sun_______".
+ */
+function findCheungYiuSunBounds(items, maxRightPt) {
+  const wordParts = [];
+  for (const item of items) {
+    if (item.x >= maxRightPt) continue;
+    const stripped = stripItemLetterBounds(item);
+    if (!stripped) continue;
 
-  // Scan canvas ONLY in the "Signed: ________" slot (strictly left of "Date:")
-  let sigUnderline = null;
-  if (ctx && targetSignedLine) {
-    const region = {
-      x0: Math.max(0, signedLeftPt * scale),
-      y0: Math.max(0, (targetSignedLine.y - 6) * scale),
-      x1: Math.min(widthPt * scale, signedRightLimitPt * scale),
-      y1: Math.min(heightPt * scale, (targetSignedLine.y1 + 14) * scale),
-    };
-    const hLines = findHorizontalLines(ctx, region, 165, 45 * scale);
-    if (hLines.length > 0) {
-      if (cheungBounds) {
-        const nameMidPx = ((cheungBounds.x + cheungBounds.x1) / 2) * scale;
-        sigUnderline =
-          hLines
-            .filter((hl) => hl.x0 - 20 * scale <= nameMidPx && hl.x1 + 20 * scale >= nameMidPx)
-            .sort((a, b) => b.length - a.length)[0] ||
-          hLines.sort((a, b) => b.length - a.length)[0];
-      } else {
-        sigUnderline = hLines.sort((a, b) => b.length - a.length)[0];
+    // Combined phrase inside a single item (possibly surrounded by underscores)
+    const fullMatch = stripped.text.match(/cheung[\s\u00a0_]*yiu[\s\u00a0_]*sun/i);
+    if (fullMatch && fullMatch.index !== undefined) {
+      const charW = (stripped.x1 - stripped.x) / Math.max(1, stripped.text.length);
+      wordParts.push({
+        word: 'cheung yiu sun',
+        x: stripped.x + fullMatch.index * charW,
+        x1: stripped.x + (fullMatch.index + fullMatch[0].length) * charW,
+        y: stripped.y,
+        y1: stripped.y1,
+      });
+      continue;
+    }
+
+    // Individual word items (e.g. "_______Cheung", "Yiu", "Sun_______")
+    const tokenRegex = /[A-Za-z]+/g;
+    let m;
+    while ((m = tokenRegex.exec(stripped.text)) !== null) {
+      const tok = m[0].toLowerCase();
+      if (tok === 'cheung' || tok === 'yiu' || tok === 'sun') {
+        const charW = (stripped.x1 - stripped.x) / Math.max(1, stripped.text.length);
+        wordParts.push({
+          word: tok,
+          x: stripped.x + m.index * charW,
+          x1: stripped.x + (m.index + m[0].length) * charW,
+          y: stripped.y,
+          y1: stripped.y1,
+        });
       }
     }
   }
 
-  // Compute safe horizontal center (NEVER use targetSignedLine.x1 + 75 — that lands past Date!)
+  if (wordParts.length === 0) return null;
+  const hasCheung = wordParts.some((p) => p.word.includes('cheung'));
+  const hasSun = wordParts.some((p) => p.word.includes('sun'));
+  if (!hasCheung && !hasSun && wordParts.length < 2) return null;
+
+  return {
+    x: Math.min(...wordParts.map((p) => p.x)),
+    x1: Math.max(...wordParts.map((p) => p.x1)),
+    y: Math.min(...wordParts.map((p) => p.y)),
+    y1: Math.max(...wordParts.map((p) => p.y1)),
+  };
+}
+
+/**
+ * Detect the Independent Checking Engineer signature placement on an ICE Certificate (Page 1).
+ *
+ * Rules (v6):
+ *  - Identify the engineer's Signed: line by the "Wilson & Associates" text directly below it.
+ *  - Read "Cheung Yiu Sun" word-by-word on the Name: line directly below that Signed: line,
+ *    stripping leading/trailing underscores & whitespace for letter-only bounds.
+ *  - Visually scan horizontal underlines in the left half of the A4 page
+ *    (x in [0.06*W, 0.45*W], y in [0.55*H, 0.84*H], length in [0.16*W, 0.36*W])
+ *    and deduplicate runs within 6 pt vertically (keeping the longest run per underline).
+ *  - Center horizontally on "Cheung Yiu Sun" letters if inside the underline span;
+ *    otherwise center on (left + right) / 2 of the engineer's Signed: underline.
+ *  - Place bottom ~2.6 pt (11 px @ 300 DPI) above the Signed: underline;
+ *    width ~66 pt (275 px @ 300 DPI) or ~88% of name width.
+ *  - Safety check: if signature center is past the right end of the Signed: underline
+ *    or overlaps "Date:", DO NOT auto-place — return { shouldSign: false, needsManualCheck: true }.
+ */
+export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ctx, scale, cfg }) {
+  const lines = groupTextLines(textInfo.items, 6);
+
+  // 1. Identify the engineer's Signed: line by the "Wilson & Associates" text directly below it
+  const wilsonLines = lines.filter((l) => /wilson\s*&?\s*associates/i.test(l.text));
+  const wilsonLine = wilsonLines.length > 0 ? wilsonLines[wilsonLines.length - 1] : null;
+
+  let targetSignedLine = null;
+  if (wilsonLine) {
+    // Nearest Signed: line above Wilson & Associates
+    const candidates = lines.filter((l) => l.y < wilsonLine.y && /signed\s*:/i.test(l.text));
+    if (candidates.length > 0) {
+      targetSignedLine = candidates[candidates.length - 1];
+    }
+  }
+  if (!targetSignedLine) {
+    // Fallback only if "Wilson & Associates" is absent from text layer
+    const signedLines = lines.filter((l) => /signed\s*:/i.test(l.text));
+    targetSignedLine = signedLines.length >= 2 ? signedLines[1] : signedLines[0] || null;
+  }
+
+  const dateLabelBounds = targetSignedLine
+    ? findPhraseBoundsOnLine(targetSignedLine, /date\s*:/i)
+    : null;
+
+  // 2. Read "Cheung Yiu Sun" word-by-word on the Name: line directly below that Signed: line
+  const maxRightPt = dateLabelBounds ? dateLabelBounds.x : widthPt * 0.55;
+  let cheungBounds = null;
+
+  if (targetSignedLine) {
+    const belowLines = lines.filter((l) => {
+      if (l.y <= targetSignedLine.y) return false;
+      if (wilsonLine && l.y >= wilsonLine.y) return false;
+      return l.y - targetSignedLine.y <= 70;
+    });
+    // Prefer a Name: line directly below Signed:
+    const nameLine = belowLines.find((l) => /name\s*:/i.test(l.text));
+    if (nameLine) {
+      cheungBounds = findCheungYiuSunBounds(nameLine.items, maxRightPt);
+    }
+    if (!cheungBounds) {
+      for (const l of belowLines) {
+        cheungBounds = findCheungYiuSunBounds(l.items, maxRightPt);
+        if (cheungBounds) break;
+      }
+    }
+  }
+
+  if (!cheungBounds) {
+    // Last-resort scan across items below Signed: (or whole page left half)
+    const fallbackItems = textInfo.items.filter((it) => {
+      if (targetSignedLine && it.y <= targetSignedLine.y) return false;
+      if (wilsonLine && it.y >= wilsonLine.y) return false;
+      return it.x < maxRightPt;
+    });
+    cheungBounds = findCheungYiuSunBounds(fallbackItems, maxRightPt);
+  }
+
+  // 3. Visually scan horizontal underlines in the left half of the A4 page & dedupe within 6 pt
+  let sigUnderline = null;
+  if (ctx && scale > 0) {
+    const minLenPx = 0.16 * widthPt * scale;
+    const maxLenPx = 0.36 * widthPt * scale;
+    const region = {
+      x0: 0.06 * widthPt * scale,
+      y0: 0.55 * heightPt * scale,
+      x1: 0.45 * widthPt * scale,
+      y1: 0.84 * heightPt * scale,
+    };
+
+    const rawLines = findHorizontalLines(ctx, region, 165, minLenPx).filter(
+      (hl) => hl.length >= minLenPx && hl.length <= maxLenPx
+    );
+    const deduped = dedupeHorizontalLines(rawLines, 6 * scale);
+
+    if (deduped.length > 0) {
+      if (targetSignedLine) {
+        const signedRefY = (targetSignedLine.baselineY + 1) * scale;
+        const maxY = wilsonLine ? wilsonLine.y * scale : (targetSignedLine.y1 + 20) * scale;
+        const nearSigned = deduped
+          .filter((hl) => hl.y >= (targetSignedLine.y - 6) * scale && hl.y <= maxY)
+          .sort((a, b) => Math.abs(a.y - signedRefY) - Math.abs(b.y - signedRefY));
+        sigUnderline = nearSigned[0] || null;
+      }
+      if (!sigUnderline && wilsonLine) {
+        // Nearest underline strictly above Wilson & Associates (and above the Name: line if known)
+        const upperLimitY = cheungBounds ? cheungBounds.y * scale : wilsonLine.y * scale;
+        const above = deduped.filter((hl) => hl.y < upperLimitY);
+        if (above.length > 0) {
+          sigUnderline = above[above.length - 1];
+        }
+      }
+      if (!sigUnderline) {
+        sigUnderline = deduped[deduped.length - 1];
+      }
+    }
+  }
+
+  // Require at least one concrete anchor (name bounds or scanned underline)
+  if (!cheungBounds && !sigUnderline) {
+    return {
+      shouldSign: false,
+      needsManualCheck: true,
+      xPt: widthPt * 0.25,
+      yPt: heightPt * 0.72,
+      widthPt: ((cfg?.widthPxAt300 ?? 275) / 300) * 72,
+      heightPt: (((cfg?.widthPxAt300 ?? 275) / 300) * 72) * sigAspect,
+      confidence: 'low',
+      inkDensity: 0,
+      reason: 'Could not detect engineer Signed: underline or "Cheung Yiu Sun" — please place manually in Preview / Adjust.',
+    };
+  }
+
+  const ulLeftPt = sigUnderline ? sigUnderline.x0 / scale : null;
+  const ulRightPt = sigUnderline ? sigUnderline.x1 / scale : null;
+
+  // 4. Center horizontally on "Cheung Yiu Sun" letters if inside the underline span;
+  //    otherwise center on (left + right) / 2 of the engineer's Signed: underline.
   let centerXPt;
   let confidence = 'medium';
-  if (cheungBounds && (!dateLabelBounds || (cheungBounds.x + cheungBounds.x1) / 2 < dateLabelBounds.x)) {
-    centerXPt = (cheungBounds.x + cheungBounds.x1) / 2;
-    confidence = sigUnderline ? 'high' : 'medium';
+  const nameMidPt = cheungBounds ? (cheungBounds.x + cheungBounds.x1) / 2 : null;
+
+  if (sigUnderline && nameMidPt !== null && nameMidPt >= ulLeftPt && nameMidPt <= ulRightPt) {
+    centerXPt = nameMidPt;
+    confidence = 'high';
   } else if (sigUnderline) {
-    centerXPt = (sigUnderline.x0 + sigUnderline.x1) / 2 / scale;
+    centerXPt = (ulLeftPt + ulRightPt) / 2;
     confidence = 'high';
   } else {
-    centerXPt = signedLeftPt + Math.min(80, Math.max(55, (signedRightLimitPt - signedLeftPt) * 0.45));
+    centerXPt = nameMidPt;
     confidence = 'medium';
   }
 
-  const nameWidthPt = cheungBounds ? cheungBounds.x1 - cheungBounds.x : 76;
-  const defaultWidthPt = ((cfg?.widthPxAt300 ?? 275) / 300) * 72;
-  const widthSig = cheungBounds
+  // 5. Sizing and vertical placement (~66 pt wide or ~88% of name width; bottom ~2.6 pt above underline)
+  const defaultWidthPt = ((cfg?.widthPxAt300 ?? 275) / 300) * 72; // ~66 pt
+  const nameWidthPt = cheungBounds ? cheungBounds.x1 - cheungBounds.x : null;
+  const widthSig = nameWidthPt
     ? Math.max(50, Math.min(82, nameWidthPt * 0.88))
     : defaultWidthPt;
   const heightSig = widthSig * sigAspect;
@@ -502,16 +651,36 @@ export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ct
       ? targetSignedLine.baselineY + 1
       : cheungBounds.y - 6;
 
-  // Clamp xPt so signature NEVER overflows past the "Date:" label on the right
-  let xPt = centerXPt - widthSig / 2;
-  if (dateLabelBounds && xPt + widthSig > dateLabelBounds.x - 4) {
-    xPt = Math.max(signedLeftPt, dateLabelBounds.x - widthSig - 12);
-  }
+  const xPt = centerXPt - widthSig / 2;
   const yPt = lineYPt - heightSig - gapPt;
+
+  // 6. Safety check: if center is past the right end of the engineer's Signed: underline
+  //    or overlaps "Date:", DO NOT auto-place — request manual check in Preview / Adjust.
+  const pastUnderlineRight = ulRightPt !== null && centerXPt > ulRightPt;
+  const overlapsDate =
+    dateLabelBounds !== null &&
+    (centerXPt >= dateLabelBounds.x || xPt + widthSig > dateLabelBounds.x - 4);
+
+  if (pastUnderlineRight || overlapsDate) {
+    return {
+      shouldSign: false,
+      needsManualCheck: true,
+      xPt,
+      yPt,
+      widthPt: widthSig,
+      heightPt: heightSig,
+      lineYPt,
+      confidence: 'low',
+      inkDensity: 0,
+      reason: 'Safety check: signature center is past the engineer Signed: underline or overlaps "Date:" — please place manually in Preview / Adjust.',
+    };
+  }
+
   const density = ctx ? measureInkDensity(ctx, scale, { xPt, yPt, widthPt: widthSig, heightPt: heightSig }) : 0;
 
   return {
     shouldSign: true,
+    needsManualCheck: false,
     xPt,
     yPt,
     widthPt: widthSig,
@@ -521,7 +690,7 @@ export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ct
     inkDensity: density,
     reason:
       confidence === 'high'
-        ? 'Second "Signed:" underline & "Cheung Yiu Sun" midpoint'
+        ? 'Engineer "Signed:" underline (Wilson & Associates) & "Cheung Yiu Sun" midpoint'
         : 'Aligned above "Cheung Yiu Sun" (please confirm underline in preview)',
   };
 }

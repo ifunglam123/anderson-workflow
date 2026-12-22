@@ -1,6 +1,6 @@
-// Offline-first transparent Service Worker cache.
+// Network-first transparent Service Worker cache.
 // Caches only app shell assets; never touches user documents or IndexedDB.
-const CACHE_NAME = 'anderson-workflow-v5';
+const CACHE_NAME = 'anderson-workflow-v6';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -22,21 +22,21 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
-  // Only cache same-origin requests. Never intercept blob:/data:/cross-origin.
+  // Only cache same-origin http/https requests. Never intercept blob:/data:/cross-origin.
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
   if (url.origin !== self.location.origin) return;
 
   event.respondWith(
-    caches.match(request).then((cached) => {
-      if (cached) return cached;
-      return fetch(request)
-        .then((response) => {
-          if (response && response.status === 200 && response.type === 'basic') {
-            const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
-          }
-          return response;
-        })
-        .catch(() => caches.match('./index.html'));
-    })
+    fetch(request)
+      .then((response) => {
+        if (response && response.status === 200 && response.type === 'basic') {
+          const clone = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+        }
+        return response;
+      })
+      .catch(() =>
+        caches.match(request).then((cached) => cached || caches.match('./index.html'))
+      )
   );
 });
