@@ -1,6 +1,6 @@
 /**
  * Anderson Workflow System — Main browser application entry point.
- * Zero backend, zero AI, zero external network calls, no installation required.
+ * Dark theme, tabbed simplified UI, horizontal flowline status, direct PC Downloads saving.
  */
 
 import {
@@ -32,6 +32,7 @@ import {
   restoreFullBackup,
 } from './core/pack.js';
 import {
+  clearOutputDirectory,
   downloadBatchAsZip,
   getDirectoryName,
   pickOutputDirectory,
@@ -60,12 +61,13 @@ import { openDocxPreviewModal, openPdfAdjustModal } from './ui/preview-modal.js'
 const state = {
   projects: [],
   activeProject: null,
+  activeView: 'workflow',
   queue: [],
-  items: [], // Pending intake items (files + text lines)
-  results: [], // Completed outputs ready to save
+  items: [],
+  results: [],
   history: [],
-  sigCache: new Map(), // projectId -> sigInfo
-  pendingAssign: null, // { numbers, pairs }
+  sigCache: new Map(),
+  pendingAssign: null,
 };
 
 function getProject() {
@@ -78,7 +80,7 @@ async function getSignatureInfo(project) {
   const sigRec = await getProjectFile(pid, project.signing.signature);
   if (!sigRec) {
     throw new Error(
-      `Signature file "${project.signing.signature}" is missing. Import your setup pack in Setup & Backup.`
+      `Signature file "${project.signing.signature}" is missing. Load it in the Setup tab.`
     );
   }
   const info = await prepareSignatureCanvas(sigRec.data);
@@ -90,7 +92,7 @@ async function getTemplateBytes(project) {
   const rec = await getProjectFile(project.projectId, project.coverLetter.template);
   if (!rec) {
     throw new Error(
-      `Cover letter template "${project.coverLetter.template}" is missing. Import your setup pack in Setup & Backup.`
+      `Cover letter template "${project.coverLetter.template}" is missing. Load it in the Setup tab.`
     );
   }
   return rec.data;
@@ -104,6 +106,42 @@ async function hasRequiredAssets(project) {
 }
 
 // ---------------------------------------------------------------------------
+// View Navigation & Flowline
+// ---------------------------------------------------------------------------
+
+function switchView(view) {
+  state.activeView = view;
+  document.querySelectorAll('.nav-tab').forEach((btn) =>
+    btn.classList.toggle('active', btn.dataset.view === view)
+  );
+  ['workflow', 'queue', 'history', 'setup'].forEach((v) => {
+    const el = $(`#view-${v}`);
+    if (el) el.hidden = v !== view;
+  });
+  if (view === 'history') {
+    refreshHistoryView();
+  } else if (view === 'setup') {
+    renderSettingsTabs();
+  }
+}
+
+function updateFlowline() {
+  const itemCount = state.items.length;
+  const queueCount = state.queue.length;
+  const saveCount = state.results.length;
+
+  $('#flow-review-count').textContent = `${itemCount} item${itemCount === 1 ? '' : 's'}`;
+  $('#flow-queue-count').textContent = `${queueCount} draft${queueCount === 1 ? '' : 's'}`;
+  $('#flow-save-count').textContent = `${saveCount} ready`;
+
+  $('#flow-review').classList.toggle('has-items', itemCount > 0);
+  $('#flow-queue').classList.toggle('has-items', queueCount > 0);
+  $('#flow-save').classList.toggle('done-items', saveCount > 0);
+
+  $('#workflow-empty').hidden = itemCount > 0 || saveCount > 0;
+}
+
+// ---------------------------------------------------------------------------
 // Initialization
 // ---------------------------------------------------------------------------
 
@@ -112,16 +150,13 @@ async function init() {
 
   await requestPersistentStorage();
 
-  // Register transparent offline service worker when served over http(s)
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker
       .register('./sw.js')
       .then(() => {
         $('#offline-pill').hidden = false;
       })
-      .catch(() => {
-        // Ignore if blocked by corporate policy
-      });
+      .catch(() => {});
   }
 
   await reloadProjectsAndState();
@@ -147,6 +182,7 @@ async function reloadProjectsAndState() {
   renderQueue();
   renderItems();
   renderResults();
+  updateFlowline();
 }
 
 function renderProjectSwitcher() {
@@ -170,6 +206,8 @@ async function handlePdfFiles(fileList) {
     showToast('Please select PDF files.', 'error');
     return;
   }
+
+  switchView('workflow');
 
   for (const file of files) {
     const id = generateId();
@@ -197,7 +235,6 @@ async function handlePdfFiles(fileList) {
     state.items.push(item);
     renderItems();
 
-    // Classify asynchronously
     try {
       const pdfDoc = await loadPdfDocument(bytes);
       const pageCount = pdfDoc.numPages;
@@ -212,7 +249,7 @@ async function handlePdfFiles(fileList) {
 
       let cls = classifyPdfFromText(combinedText, pageCount, firstPageSize);
       if (cls.detectedType === 'unsure' && combinedText.trim().length < 40) {
-        item.reason = 'Image-only PDF — running local OCR…';
+        item.reason = 'Scanned PDF — running local OCR…';
         renderItems();
         let ocrText = '';
         for (let p = 1; p <= pagesToRead; p++) {
@@ -274,23 +311,24 @@ function handlePastedText() {
 }
 
 // ---------------------------------------------------------------------------
-// Rendering Items, Queue, Results
+// Rendering: Step 2 Items (clean + expandable Details)
 // ---------------------------------------------------------------------------
 
 function renderItems() {
+  const panel = $('#items-panel');
   const list = $('#items-list');
   const countEl = $('#items-count');
   const processBtn = $('#btn-process-all');
-  const clearBtn = $('#btn-clear-items');
 
+  panel.hidden = state.items.length === 0;
   countEl.textContent = state.items.length ? `(${state.items.length})` : '';
-  clearBtn.disabled = state.items.length === 0;
   processBtn.disabled = !state.items.some(
     (i) => i.status === 'ready' && i.userType !== 'ignore' && i.userType !== 'unsure'
   );
 
   if (state.items.length === 0) {
-    list.innerHTML = `<div class="empty-state"><p>No items queued yet. Drop PDF files or paste submission titles / reference numbers above.</p></div>`;
+    list.innerHTML = '';
+    updateFlowline();
     return;
   }
 
@@ -305,20 +343,25 @@ function renderItems() {
 
   list.innerHTML = state.items
     .map((item) => {
-      const badgeClass =
-        item.status === 'classifying'
-          ? 'status-accent'
-          : item.userType === 'unsure'
-            ? 'status-warn'
-            : item.userType === 'ignore'
-              ? ''
-              : 'status-safe';
-
       const isPdf = item.source === 'pdf';
       const isSigningJob = ['designDrawing', 'checkCert', 'iceCert'].includes(item.userType);
+      const showFilename =
+        (isPdf && isSigningJob) ||
+        item.userType === 'coverLetterStage1' ||
+        item.userType === 'coverLetterCombined';
+
+      const stageBadge =
+        item.status === 'classifying'
+          ? '<span class="mini-stage stage-review">Analyzing…</span>'
+          : item.userType === 'unsure'
+            ? '<span class="status-badge status-warn">Pick type</span>'
+            : item.userType === 'ignore'
+              ? '<span class="status-badge">Ignored</span>'
+              : '<span class="mini-stage stage-review">Step 2 · Ready</span>';
+
       const dupHtml = item.duplicateOf
         ? `<div class="inline-warning">
-             <span><strong>Duplicate:</strong> This file was already processed on ${escapeHtml(item.duplicateOf.timestampHkt)} as <code>${escapeHtml(item.duplicateOf.outputName)}</code>.</span>
+             <span><strong>Duplicate:</strong> Already processed on ${escapeHtml(item.duplicateOf.timestampHkt)} as <code>${escapeHtml(item.duplicateOf.outputName)}</code>.</span>
              <button type="button" class="btn btn-secondary btn-sm" data-action="ignore-item" data-id="${item.id}">Ignore</button>
            </div>`
         : '';
@@ -329,39 +372,42 @@ function renderItems() {
           : '';
 
       return `
-        <div class="item-row" data-id="${item.id}">
-          <div class="item-top">
-            <div class="item-title-block">
-              <div class="item-name">${escapeHtml(item.inputName)}</div>
-              <div class="item-meta">
-                <span class="status-badge ${badgeClass}">${item.status === 'classifying' ? 'Analyzing…' : escapeHtml(item.userType === 'unsure' ? 'Needs selection' : item.userType === 'ignore' ? 'Ignored' : 'Ready')}</span>
-                <span>${escapeHtml(item.reason)}</span>
+        <div class="doc-row" data-id="${item.id}">
+          <div class="doc-main">
+            <div class="doc-title-col">
+              <div class="doc-name">${escapeHtml(item.inputName)}</div>
+              <div class="doc-meta-line">
+                ${stageBadge}
+                <details class="details-toggle">
+                  <summary>Details ▾</summary>
+                  <div class="details-body">
+                    <div class="muted">${escapeHtml(item.reason)}</div>
+                    ${
+                      showFilename
+                        ? `<div class="item-filename-row">
+                             <label for="out-${item.id}">Output name:</label>
+                             <input id="out-${item.id}" type="text" class="input" data-action="edit-filename" data-id="${item.id}" value="${escapeHtml(item.outputFilename)}" />
+                           </div>`
+                        : ''
+                    }
+                  </div>
+                </details>
               </div>
             </div>
-            <div class="item-controls">
+            <div class="doc-actions">
               <select class="select select-compact" data-action="change-type" data-id="${item.id}" aria-label="Document type">
                 ${optionsHtml(item.userType)}
               </select>
               ${
                 isPdf && isSigningJob
-                  ? `<button type="button" class="btn btn-secondary btn-sm" data-action="preview-item" data-id="${item.id}">Preview / Adjust</button>`
+                  ? `<button type="button" class="btn btn-secondary btn-sm" data-action="preview-item" data-id="${item.id}">Adjust</button>`
                   : ''
               }
-              <button type="button" class="btn btn-danger-ghost btn-sm" data-action="remove-item" data-id="${item.id}" title="Remove item">✕</button>
+              <button type="button" class="btn btn-danger-ghost btn-sm" data-action="remove-item" data-id="${item.id}" title="Remove">✕</button>
             </div>
           </div>
           ${dupHtml}
           ${warnNotInput}
-          ${
-            (isPdf && isSigningJob) ||
-            item.userType === 'coverLetterStage1' ||
-            item.userType === 'coverLetterCombined'
-              ? `<div class="item-filename-row">
-                   <label for="out-${item.id}">Output name:</label>
-                   <input id="out-${item.id}" type="text" class="input" data-action="edit-filename" data-id="${item.id}" value="${escapeHtml(item.outputFilename)}" />
-                 </div>`
-              : ''
-          }
         </div>
       `;
     })
@@ -410,6 +456,8 @@ function renderItems() {
   list.querySelectorAll('[data-action="preview-item"]').forEach((btn) => {
     btn.addEventListener('click', () => previewPdfItem(btn.dataset.id));
   });
+
+  updateFlowline();
 }
 
 async function previewPdfItem(id) {
@@ -442,29 +490,36 @@ async function previewPdfItem(id) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Rendering: Step 3 Queue Tab
+// ---------------------------------------------------------------------------
+
 function renderQueue() {
   const el = $('#queue-list');
   $('#queue-count').textContent = state.queue.length;
   if (state.queue.length === 0) {
     el.innerHTML = `<div class="empty-state"><p>No drafts are waiting for a reference number.</p></div>`;
+    updateFlowline();
     return;
   }
 
   el.innerHTML = state.queue
     .map(
       (q, idx) => `
-      <div class="queue-item" data-qid="${q.id}">
-        <div class="queue-item-head">
-          <span class="queue-pos">#${idx + 1}</span>
-          <div class="queue-item-title">${escapeHtml(q.title)}</div>
-        </div>
-        <div class="queue-item-meta">
-          <span>${escapeHtml(q.issueDateDisplay || q.issueDate)}</span>
-          <div class="btn-group">
+      <div class="doc-row" data-qid="${q.id}">
+        <div class="doc-main">
+          <div class="doc-title-col">
+            <div class="doc-name"><span class="mini-stage stage-queue">#${idx + 1} · Waiting ref</span> &nbsp;${escapeHtml(q.title)}</div>
+            <div class="doc-meta-line">
+              <span>${escapeHtml(q.issueDateDisplay || q.issueDate)}</span>
+              <span><code>${escapeHtml(q.filename)}</code></span>
+            </div>
+          </div>
+          <div class="doc-actions">
             <button type="button" class="btn btn-ghost btn-sm" data-qact="up" data-idx="${idx}" ${idx === 0 ? 'disabled' : ''} title="Move up">↑</button>
             <button type="button" class="btn btn-ghost btn-sm" data-qact="down" data-idx="${idx}" ${idx === state.queue.length - 1 ? 'disabled' : ''} title="Move down">↓</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-qact="dl" data-id="${q.id}" title="Download draft .docx">↓.docx</button>
-            <button type="button" class="btn btn-danger-ghost btn-sm" data-qact="rm" data-id="${q.id}" title="Remove draft">✕</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-qact="dl" data-id="${q.id}">Save draft</button>
+            <button type="button" class="btn btn-danger-ghost btn-sm" data-qact="rm" data-id="${q.id}" title="Remove">✕</button>
           </div>
         </div>
       </div>`
@@ -481,11 +536,12 @@ function renderQueue() {
     btn.addEventListener('click', async () => {
       const q = state.queue.find((x) => x.id === btn.dataset.id);
       if (q) {
-        await saveFile(
+        const res = await saveFile(
           q.filename,
           q.docxBytes,
           'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
         );
+        showToast(`Saved to Downloads: ${res.location}`, 'success');
       }
     })
   );
@@ -496,6 +552,8 @@ function renderQueue() {
       renderQueue();
     })
   );
+
+  updateFlowline();
 }
 
 async function moveQueueItem(idx, delta) {
@@ -509,31 +567,41 @@ async function moveQueueItem(idx, delta) {
   renderQueue();
 }
 
+// ---------------------------------------------------------------------------
+// Rendering: Step 4 Ready to Save (compact + expandable Details)
+// ---------------------------------------------------------------------------
+
 function renderResults() {
   const panel = $('#results-panel');
   const list = $('#results-list');
+  panel.hidden = state.results.length === 0;
   if (state.results.length === 0) {
-    panel.hidden = true;
+    list.innerHTML = '';
+    updateFlowline();
     return;
   }
-  panel.hidden = false;
-
-  const folderName = getDirectoryName();
-  $('#btn-pick-folder').textContent = folderName ? `Folder: ${folderName}` : 'Choose folder…';
 
   list.innerHTML = state.results
-    .map(
-      (r) => `
-      <div class="result-row">
-        <div class="item-top">
-          <div class="item-title-block">
-            <div class="item-name">${escapeHtml(r.filename)}</div>
-            <div class="item-meta">
-              <span class="status-badge ${r.passed ? 'status-safe' : 'status-warn'}">${r.passed ? 'Checks passed' : 'Review checks'}</span>
+    .map((r) => {
+      const stagePill =
+        r.stage === 1
+          ? '<span class="mini-stage stage-queue">Draft · In Queue</span>'
+          : r.stage === 2
+            ? '<span class="mini-stage stage-done">Final · Ready</span>'
+            : '<span class="mini-stage stage-done">Signed · Ready</span>';
+
+      return `
+      <div class="doc-row">
+        <div class="doc-main">
+          <div class="doc-title-col">
+            <div class="doc-name">${escapeHtml(r.filename)}</div>
+            <div class="doc-meta-line">
+              ${stagePill}
+              <span class="status-badge ${r.passed ? 'status-safe' : 'status-warn'}">${r.passed ? '✓ Passed' : '! Check'}</span>
               <span>${escapeHtml(r.summary)}</span>
             </div>
           </div>
-          <div class="item-controls">
+          <div class="doc-actions">
             ${
               r.kind === 'docx'
                 ? `<button type="button" class="btn btn-secondary btn-sm" data-ract="preview" data-id="${r.id}">Preview</button>`
@@ -542,21 +610,26 @@ function renderResults() {
             <button type="button" class="btn btn-primary btn-sm" data-ract="save" data-id="${r.id}">Save</button>
           </div>
         </div>
-        ${
-          r.stage === 2
-            ? `<div class="word-note">Final .docx ready — open in Microsoft Word and choose <strong>File &gt; Save As &gt; PDF</strong> keeping the same base name.</div>`
-            : ''
-        }
-        <div class="checks-row">
-          ${r.checks
-            .map(
-              (c) =>
-                `<span class="status-badge ${c.ok ? 'status-safe' : 'status-warn'}" title="${escapeHtml(c.detail)}">${c.ok ? '✓' : '!'} ${escapeHtml(c.label)}</span>`
-            )
-            .join('')}
-        </div>
-      </div>`
-    )
+        <details class="details-toggle">
+          <summary>Details &amp; checks ▾</summary>
+          <div class="details-body">
+            ${
+              r.stage === 2
+                ? `<div class="word-note">To make the PDF, open this <code>.docx</code> in Microsoft Word → <strong>File &gt; Save As &gt; PDF</strong> (same filename).</div>`
+                : ''
+            }
+            <div class="checks-row">
+              ${r.checks
+                .map(
+                  (c) =>
+                    `<span class="status-badge ${c.ok ? 'status-safe' : 'status-warn'}" title="${escapeHtml(c.detail)}">${c.ok ? '✓' : '!'} ${escapeHtml(c.label)}</span>`
+                )
+                .join('')}
+            </div>
+          </div>
+        </details>
+      </div>`;
+    })
     .join('');
 
   list.querySelectorAll('[data-ract="save"]').forEach((btn) =>
@@ -568,9 +641,12 @@ function renderResults() {
           ? 'application/pdf'
           : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
       const res = await saveFile(r.filename, r.bytes, mime);
-      if (res.method !== 'cancelled') {
-        showToast(`Saved ${r.filename}`, 'success');
-      }
+      showToast(
+        res.method === 'folder'
+          ? `Saved to ${res.location}`
+          : `Saved to Downloads: ${res.location}`,
+        'success'
+      );
     })
   );
 
@@ -586,6 +662,8 @@ function renderResults() {
       });
     })
   );
+
+  updateFlowline();
 }
 
 // ---------------------------------------------------------------------------
@@ -622,13 +700,13 @@ async function processReadyItems() {
           projectConfig: project,
         });
         const inspected = await inspectCoverLetterDocx(draft.bytes);
+        const outName = item.outputFilename || draft.filename;
         const qa = checkCoverLetter({
           stage: 1,
-          filename: item.outputFilename || draft.filename,
+          filename: outName,
           inspected,
           expectedRef: project.coverLetter.refPlaceholder,
         });
-        const outName = item.outputFilename || draft.filename;
 
         await addQueueItem({
           projectId: project.projectId,
@@ -658,7 +736,7 @@ async function processReadyItems() {
           inspected,
           passed: qa.passed,
           checks: qa.checks,
-          summary: `Stage 1 draft · Added to pending queue · Ref: ${draft.meta.ourRef}`,
+          summary: draft.meta.ourRef,
         });
       } else if (item.userType === 'coverLetterCombined') {
         const templateBytes = await getTemplateBytes(project);
@@ -701,7 +779,7 @@ async function processReadyItems() {
           inspected,
           passed: qa.passed,
           checks: qa.checks,
-          summary: `Stage 1 + 2 final · Ref: ${finalDoc.meta.ourRef}`,
+          summary: finalDoc.meta.ourRef,
         });
       } else if (item.userType === 'coverLetterStage2') {
         stage2Requests.push(item);
@@ -728,13 +806,12 @@ async function processReadyItems() {
             likelyAlreadySigned: p.placement.likelyAlreadySigned,
           }));
 
-        // Q5: Warn and confirm if likely already signed and user hasn't previewed/confirmed
         const flagged = placements.filter((pl) => pl.shouldSign && pl.likelyAlreadySigned);
         if (flagged.length > 0 && !item.customPlacements) {
           const proceed = window.confirm(
             `"${item.inputName}" appears to already have dark ink in the signature spot on page ${flagged
               .map((f) => f.pageNumber)
-              .join(', ')}.\n\nClick OK to sign anyway, or Cancel to review in Preview / Adjust.`
+              .join(', ')}.\n\nClick OK to sign anyway, or Cancel to adjust.`
           );
           if (!proceed) {
             item.analysis = analysis;
@@ -776,7 +853,7 @@ async function processReadyItems() {
           bytes: signed.bytes,
           passed: qa.passed,
           checks: qa.checks,
-          summary: `${signedCount}/${signed.pageCount} page(s) signed · Flattened at ${signed.dpi} DPI`,
+          summary: `${signedCount}/${signed.pageCount}p · ${signed.dpi} DPI`,
         });
       }
     } catch (err) {
@@ -788,7 +865,7 @@ async function processReadyItems() {
   state.items = remaining;
   state.queue = await listQueue(project.projectId);
   state.history = await listHistory(project.projectId);
-  btn.textContent = 'Process ready items';
+  btn.textContent = 'Process ready';
   renderItems();
   renderQueue();
   renderResults();
@@ -850,12 +927,12 @@ function openAssignConfirmation(refNumbers) {
     </div>
     ${
       unused.length > 0
-        ? `<div class="inline-warning" style="margin-top:10px;">Unused reference number(s) (more numbers than drafts): <code>${escapeHtml(unused.join(', '))}</code></div>`
+        ? `<div class="inline-warning" style="margin-top:10px;">Unused reference number(s): <code>${escapeHtml(unused.join(', '))}</code></div>`
         : ''
     }
     ${
       remainingCount > 0
-        ? `<p class="muted small" style="margin-top:10px;">${remainingCount} draft(s) will remain in the pending queue.</p>`
+        ? `<p class="muted small" style="margin-top:10px;">${remainingCount} draft(s) will remain in the queue.</p>`
         : ''
     }
   `;
@@ -905,7 +982,7 @@ async function confirmAssignStage2() {
         inspected,
         passed: qa.passed,
         checks: qa.checks,
-        summary: `Stage 2 final · Ref: ${finalDoc.meta.ourRef}`,
+        summary: finalDoc.meta.ourRef,
       });
     } catch (err) {
       showToast(`Failed ${pair.queueItem.filename}: ${err.message}`, 'error');
@@ -917,6 +994,7 @@ async function confirmAssignStage2() {
   $('#quick-ref-input').value = '';
   renderQueue();
   renderResults();
+  switchView('workflow');
   if (unused.length > 0) {
     showToast(`Done. Unused refs: ${unused.join(', ')}`, 'default', 5000);
   } else {
@@ -925,14 +1003,12 @@ async function confirmAssignStage2() {
 }
 
 // ---------------------------------------------------------------------------
-// History & Settings Modals
+// History Tab
 // ---------------------------------------------------------------------------
 
-async function openHistoryModal() {
+async function refreshHistoryView() {
   state.history = await listHistory(getProject().projectId);
-  renderHistoryTable('');
-  $('#history-search').value = '';
-  $('#history-modal').hidden = false;
+  renderHistoryTable($('#history-search').value || '');
 }
 
 function renderHistoryTable(query) {
@@ -956,7 +1032,7 @@ function renderHistoryTable(query) {
   wrap.innerHTML = `
     <table>
       <thead>
-        <tr><th>Time (HKT)</th><th>Job</th><th>Input</th><th>Output</th><th>Ref</th><th>SHA-256 (prefix)</th></tr>
+        <tr><th>Time (HKT)</th><th>Job</th><th>Output</th><th>Ref</th><th>Hash</th></tr>
       </thead>
       <tbody>
         ${rows
@@ -965,10 +1041,9 @@ function renderHistoryTable(query) {
           <tr>
             <td style="white-space:nowrap;">${escapeHtml(r.timestampHkt)}</td>
             <td>${escapeHtml(r.jobType)}${r.manualOverride ? ' <span class="status-badge status-warn">manual</span>' : ''}</td>
-            <td>${escapeHtml(r.inputName)}</td>
             <td><code>${escapeHtml(r.outputName)}</code></td>
             <td>${escapeHtml(r.refUsed || '—')}</td>
-            <td><code>${escapeHtml((r.inputHash || '').slice(0, 12))}</code></td>
+            <td><code>${escapeHtml((r.inputHash || '').slice(0, 10))}</code></td>
           </tr>`
           )
           .join('')}
@@ -977,11 +1052,9 @@ function renderHistoryTable(query) {
   `;
 }
 
-function openSettingsModal(initialTab = 'pack') {
-  renderSettingsTabs();
-  switchSettingsTab(initialTab);
-  $('#settings-modal').hidden = false;
-}
+// ---------------------------------------------------------------------------
+// Setup Tab
+// ---------------------------------------------------------------------------
 
 function switchSettingsTab(tab) {
   document.querySelectorAll('.tab-btn').forEach((b) =>
@@ -995,17 +1068,25 @@ function switchSettingsTab(tab) {
 
 function renderSettingsTabs() {
   const project = getProject();
+  const folderName = getDirectoryName();
 
-  // Tab 1: Import setup pack + Backup / Restore
   $('#tab-pack').innerHTML = `
     <div class="settings-card">
+      <strong>Save location</strong>
+      <p class="muted small">Default: clicking <strong>Save</strong> downloads directly to your PC's <strong>Downloads</strong> folder (no popup dialog).</p>
+      <div class="btn-group">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-pick-folder">${folderName ? `Using folder: ${escapeHtml(folderName)}` : 'Choose custom folder (optional)…'}</button>
+        ${folderName ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-reset-folder">Reset to Downloads</button>` : ''}
+      </div>
+    </div>
+    <div class="settings-card">
       <strong>Import Setup Pack (.zip)</strong>
-      <p class="muted small">Loads project settings, <code>cover-letter-template.docx</code>, and <code>wil.png</code> into your browser's IndexedDB. Files never leave your PC.</p>
+      <p class="muted small">Loads your project settings, <code>cover-letter-template.docx</code>, and <code>wil.png</code> into this browser only.</p>
       <input id="inp-setup-pack" type="file" accept=".zip" class="input" />
     </div>
     <div class="settings-card">
       <strong>Full Backup &amp; Restore</strong>
-      <p class="muted small">Export your projects, templates, signature, pending FIFO queue drafts, and history metadata as a single <code>.zip</code> backup.</p>
+      <p class="muted small">Save or restore your templates, signature, pending queue, and history metadata as one <code>.zip</code>.</p>
       <div class="btn-group">
         <button type="button" class="btn btn-primary btn-sm" id="btn-export-backup">Export backup (.zip)</button>
         <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
@@ -1016,6 +1097,24 @@ function renderSettingsTabs() {
     </div>
   `;
 
+  $('#btn-pick-folder').addEventListener('click', async () => {
+    try {
+      const name = await pickOutputDirectory();
+      showToast(`Outputs will save directly to "${name}".`, 'success');
+      renderSettingsTabs();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+  const resetBtn = $('#btn-reset-folder');
+  if (resetBtn) {
+    resetBtn.addEventListener('click', () => {
+      clearOutputDirectory();
+      showToast('Save location reset to Downloads folder.', 'success');
+      renderSettingsTabs();
+    });
+  }
+
   $('#inp-setup-pack').addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (!file) return;
@@ -1024,11 +1123,11 @@ function renderSettingsTabs() {
       state.sigCache.clear();
       await reloadProjectsAndState();
       showToast(
-        `Imported project(s): ${res.importedProjects.join(', ')}${res.migratedQueueCount ? ` (+${res.migratedQueueCount} queued draft)` : ''}`,
+        `Loaded project(s): ${res.importedProjects.join(', ')}${res.migratedQueueCount ? ` (+${res.migratedQueueCount} queued draft)` : ''}`,
         'success',
         5000
       );
-      $('#settings-modal').hidden = true;
+      switchView('workflow');
     } catch (err) {
       showToast(err.message, 'error', 6000);
     }
@@ -1038,7 +1137,7 @@ function renderSettingsTabs() {
     try {
       const { blob, filename } = await exportFullBackupBlob();
       triggerBrowserDownload(blob, filename);
-      showToast(`Backup exported: ${filename}`, 'success');
+      showToast(`Backup saved: ${filename}`, 'success');
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -1055,29 +1154,28 @@ function renderSettingsTabs() {
         `Restored ${res.projectsCount ?? 1} project(s), ${res.queueCount ?? 0} draft(s), ${res.historyCount ?? 0} history record(s).`,
         'success'
       );
-      $('#settings-modal').hidden = true;
+      switchView('workflow');
     } catch (err) {
       showToast(err.message, 'error', 6000);
     }
   });
 
-  // Tab 2: In-browser Setup Pack Creator (no Node/Python needed on Windows PC)
   $('#tab-builder').innerHTML = `
     <div class="settings-card">
-      <strong>Create Setup Pack directly in your browser</strong>
-      <p class="muted small">Drop your local <code>cover-letter-template.docx</code> and <code>wil.png</code> to load them immediately into Anderson AND optionally save <code>anderson-setup-pack.zip</code> for backup.</p>
+      <strong>Load template &amp; signature directly</strong>
+      <p class="muted small">Select your local <code>cover-letter-template.docx</code> and <code>wil.png</code>. Saves them privately in this browser and downloads a backup <code>anderson-setup-pack.zip</code>.</p>
       <div class="form-grid">
         <div class="form-field">
           <label class="field-label" for="bld-template">Cover letter template (.docx)</label>
           <input id="bld-template" type="file" accept=".docx" class="input" />
         </div>
         <div class="form-field">
-          <label class="field-label" for="bld-sig">Signature image (.png, transparent)</label>
+          <label class="field-label" for="bld-sig">Signature image (.png)</label>
           <input id="bld-sig" type="file" accept=".png,image/png" class="input" />
         </div>
       </div>
       <div class="btn-group">
-        <button type="button" class="btn btn-primary btn-sm" id="btn-bld-import">Load into browser &amp; download pack</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-bld-import">Load into browser &amp; save backup</button>
       </div>
     </div>
   `;
@@ -1101,14 +1199,13 @@ function renderSettingsTabs() {
       triggerBrowserDownload(packBlob, 'anderson-setup-pack.zip');
       state.sigCache.clear();
       await reloadProjectsAndState();
-      showToast('Setup pack created, loaded into browser, and downloaded!', 'success', 5000);
-      $('#settings-modal').hidden = true;
+      showToast('Setup complete! Backup saved to Downloads.', 'success', 5000);
+      switchView('workflow');
     } catch (err) {
       showToast(err.message, 'error', 6000);
     }
   });
 
-  // Tab 3: Project Settings Editor
   $('#tab-project').innerHTML = `
     <div class="settings-card">
       <strong>Active Project: ${escapeHtml(project.displayName)}</strong>
@@ -1129,13 +1226,13 @@ function renderSettingsTabs() {
       <div class="form-field">
         <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
           <input id="cfg-fix-space" type="checkbox" ${project.coverLetter.fixTitleSpacing ? 'checked' : ''} />
-          Auto-fix missing spaces in titles (e.g. "atPWCL" → "at PWCL") — off for Anderson
+          Auto-fix missing spaces in titles (e.g. "atPWCL" → "at PWCL")
         </label>
       </div>
       <div class="form-field">
         <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
           <input id="cfg-combined" type="checkbox" ${project.coverLetter.allowCombinedTitleAndRef !== false ? 'checked' : ''} />
-          Allow one-step Stage 1 → Stage 2 when title &amp; reference number are given together
+          Allow one-step Stage 1 → Stage 2 ("Title | Ref")
         </label>
       </div>
       <div class="btn-group">
@@ -1164,9 +1261,33 @@ function renderSettingsTabs() {
 // ---------------------------------------------------------------------------
 
 function bindEvents() {
+  // Primary tabs
+  document.querySelectorAll('.nav-tab').forEach((btn) =>
+    btn.addEventListener('click', () => switchView(btn.dataset.view))
+  );
+  // Flowline shortcuts
+  document.querySelectorAll('.flow-step').forEach((btn) =>
+    btn.addEventListener('click', () => switchView(btn.dataset.flowTarget || 'workflow'))
+  );
+
+  // Setup sub-tabs
+  document.querySelectorAll('.tab-btn').forEach((btn) =>
+    btn.addEventListener('click', () => switchSettingsTab(btn.dataset.tab))
+  );
+
+  // Setup banner quick buttons
+  $('#btn-banner-import').addEventListener('click', () => {
+    switchView('setup');
+    switchSettingsTab('pack');
+  });
+  $('#btn-banner-builder').addEventListener('click', () => {
+    switchView('setup');
+    switchSettingsTab('builder');
+  });
+
+  // Dropzone
   const dropzone = $('#dropzone');
   const fileInput = $('#file-input');
-
   dropzone.addEventListener('click', () => fileInput.click());
   dropzone.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') fileInput.click();
@@ -1175,7 +1296,6 @@ function bindEvents() {
     if (e.target.files?.length) handlePdfFiles(e.target.files);
     fileInput.value = '';
   });
-
   ['dragenter', 'dragover'].forEach((evt) =>
     dropzone.addEventListener(evt, (e) => {
       e.preventDefault();
@@ -1203,20 +1323,13 @@ function bindEvents() {
     state.results = [];
     renderResults();
   });
-  $('#btn-pick-folder').addEventListener('click', async () => {
-    try {
-      const name = await pickOutputDirectory();
-      showToast(`Output folder set to "${name}".`, 'success');
-      renderResults();
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
   $('#btn-download-zip').addEventListener('click', () => {
     if (state.results.length === 0) return;
     downloadBatchAsZip(state.results, `anderson-outputs-${getHktDateParts().yyyymmdd}.zip`);
+    showToast('Saved zip to Downloads.', 'success');
   });
 
+  // Queue assign
   $('#btn-assign-refs').addEventListener('click', () => {
     const exp = expandRefNumbers($('#quick-ref-input').value);
     if (!exp.ok) {
@@ -1235,32 +1348,20 @@ function bindEvents() {
   });
   $('#btn-assign-confirm').addEventListener('click', confirmAssignStage2);
 
-  $('#btn-queue-toggle').addEventListener('click', () => {
-    $('#queue-drawer').scrollIntoView({ behavior: 'smooth', block: 'start' });
-  });
-
-  $('#btn-history-toggle').addEventListener('click', openHistoryModal);
-  $('#btn-history-close').addEventListener('click', () => ($('#history-modal').hidden = true));
+  // History export
   $('#history-search').addEventListener('input', (e) => renderHistoryTable(e.target.value));
   $('#btn-export-json').addEventListener('click', () => {
     const blob = new Blob([JSON.stringify(state.history, null, 2)], { type: 'application/json' });
     triggerBrowserDownload(blob, `anderson-history-${getHktDateParts().yyyymmdd}.json`);
+    showToast('History JSON saved to Downloads.', 'success');
   });
   $('#btn-export-csv').addEventListener('click', () => {
     const headers = ['timestampHkt', 'projectId', 'jobType', 'inputName', 'outputName', 'refUsed', 'inputHash', 'manualOverride'];
     const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const csv = [headers.join(','), ...state.history.map((r) => headers.map((h) => esc(r[h])).join(','))].join('\n');
     triggerBrowserDownload(new Blob([csv], { type: 'text/csv' }), `anderson-history-${getHktDateParts().yyyymmdd}.csv`);
+    showToast('History CSV saved to Downloads.', 'success');
   });
-
-  $('#btn-settings').addEventListener('click', () => openSettingsModal('pack'));
-  $('#btn-banner-import').addEventListener('click', () => openSettingsModal('pack'));
-  $('#btn-banner-builder').addEventListener('click', () => openSettingsModal('builder'));
-  $('#btn-settings-close').addEventListener('click', () => ($('#settings-modal').hidden = true));
-
-  document.querySelectorAll('.tab-btn').forEach((btn) =>
-    btn.addEventListener('click', () => switchSettingsTab(btn.dataset.tab))
-  );
 
   $('#project-select').addEventListener('change', async (e) => {
     await setMeta('activeProjectId', e.target.value);

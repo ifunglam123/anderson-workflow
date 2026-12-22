@@ -1,6 +1,7 @@
 /**
- * File saving utilities using File System Access API (Edge/Chrome)
- * with graceful fallback to standard browser download.
+ * File saving utilities.
+ * Default "Save" downloads directly to the browser's Downloads folder (one click, no dialog).
+ * Users can optionally choose a custom output folder in the Setup tab.
  */
 
 import JSZip from 'jszip';
@@ -15,9 +16,13 @@ export function getDirectoryName() {
   return cachedDirectoryHandle?.name || null;
 }
 
+export function clearOutputDirectory() {
+  cachedDirectoryHandle = null;
+}
+
 export async function pickOutputDirectory() {
   if (!window.showDirectoryPicker) {
-    throw new Error('Folder picker is not supported in this browser; files will download normally.');
+    throw new Error('Folder picker is not supported in this browser; files will save to Downloads.');
   }
   const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
   cachedDirectoryHandle = handle;
@@ -30,7 +35,7 @@ export async function saveFile(filename, bytesOrBlob, mimeType = 'application/oc
       ? bytesOrBlob
       : new Blob([bytesOrBlob], { type: mimeType });
 
-  // 1. If user chose a session output folder, write directly there with exact filename.
+  // If user explicitly chose a session output folder in Setup, write directly there.
   if (cachedDirectoryHandle) {
     try {
       const fileHandle = await cachedDirectoryHandle.getFileHandle(filename, { create: true });
@@ -39,37 +44,12 @@ export async function saveFile(filename, bytesOrBlob, mimeType = 'application/oc
       await writable.close();
       return { method: 'folder', location: `${cachedDirectoryHandle.name}/${filename}` };
     } catch {
-      // Permission may have been revoked; fall through to save dialog / download
+      // Permission may have been revoked; fall back to Downloads
       cachedDirectoryHandle = null;
     }
   }
 
-  // 2. Try File System Access save dialog so exact filename is preserved.
-  if (window.showSaveFilePicker) {
-    try {
-      const ext = filename.includes('.') ? `.${filename.split('.').pop()}` : '';
-      const handle = await window.showSaveFilePicker({
-        suggestedName: filename,
-        types: ext
-          ? [
-              {
-                description: `${ext.toUpperCase().slice(1)} File`,
-                accept: { [mimeType]: [ext] },
-              },
-            ]
-          : undefined,
-      });
-      const writable = await handle.createWritable();
-      await writable.write(blob);
-      await writable.close();
-      return { method: 'picker', location: handle.name };
-    } catch (err) {
-      if (err?.name === 'AbortError') return { method: 'cancelled', location: '' };
-      // Fall through to normal download
-    }
-  }
-
-  // 3. Fallback: classic <a download>
+  // Default: direct one-click download straight to the PC's Downloads folder.
   triggerBrowserDownload(blob, filename);
   return { method: 'download', location: filename };
 }
