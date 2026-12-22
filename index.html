@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Local browser-based engineering document workflow system for Anderson submissions. Zero uploads, zero AI, offline-capable." />
+  <title>Anderson Workflow System</title>
+  <link rel="stylesheet" href="./src/styles/tokens.css" />
+  <link rel="stylesheet" href="./src/styles/app.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">A</div>
+          <div class="brand-text">
+            <h1>Anderson Workflow</h1>
+            <span class="brand-sub">Wilson &amp; Associates Ltd.</span>
+          </div>
+        </div>
+        <div class="project-control">
+          <label for="project-select" class="sr-only">Active project</label>
+          <select id="project-select" class="select select-compact" title="Switch active project"></select>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span id="privacy-pill" class="status-badge status-safe" title="All processing stays inside your browser. Zero uploads.">
+          <span class="status-dot" aria-hidden="true"></span>
+          Local only
+        </span>
+        <span id="offline-pill" class="status-badge status-neutral" hidden>Offline ready</span>
+        <button id="btn-queue-toggle" type="button" class="btn btn-secondary btn-sm">
+          Queue <span id="queue-count" class="count-badge">0</span>
+        </button>
+        <button id="btn-history-toggle" type="button" class="btn btn-secondary btn-sm">History</button>
+        <button id="btn-settings" type="button" class="btn btn-secondary btn-sm">Setup &amp; Backup</button>
+      </div>
+    </header>
+
+    <!-- First-run / Missing Setup Banner -->
+    <section id="setup-banner" class="banner banner-info" hidden aria-live="polite">
+      <div class="banner-body">
+        <strong>Setup pack needed.</strong>
+        <span>Import <code>anderson-setup-pack.zip</code> (or create one from your template &amp; signature) to load project settings, <code>cover-letter-template.docx</code>, and <code>wil.png</code> into your browser.</span>
+      </div>
+      <div class="banner-actions">
+        <button id="btn-banner-import" type="button" class="btn btn-primary btn-sm">Import setup pack</button>
+        <button id="btn-banner-builder" type="button" class="btn btn-secondary btn-sm">Create from files</button>
+      </div>
+    </section>
+
+    <!-- Main Layout -->
+    <main class="workspace-grid">
+      <!-- Primary Column -->
+      <section class="workspace-main" aria-label="Document Intake and Processing">
+        <!-- Input Composer Card -->
+        <div class="panel intake-panel">
+          <div class="intake-grid">
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop PDF files here or click to pick files">
+              <div class="dropzone-icon" aria-hidden="true">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                  <polyline points="14 2 14 8 20 8"></polyline>
+                  <line x1="12" y1="18" x2="12" y2="12"></line>
+                  <polyline points="9 15 12 12 15 15"></polyline>
+                </svg>
+              </div>
+              <div class="dropzone-copy">
+                <strong>Drop PDFs here</strong> or <span class="link-like">browse files</span>
+                <div class="muted small">Design drawings (144 DPI), Check Certs &amp; ICE Certs (300 DPI)</div>
+              </div>
+              <input id="file-input" type="file" accept=".pdf,application/pdf" multiple hidden />
+            </div>
+
+            <div class="paste-box">
+              <label for="paste-input" class="field-label">Paste submission titles or reference numbers</label>
+              <textarea
+                id="paste-input"
+                class="textarea"
+                rows="3"
+                placeholder="Examples:&#10;20261217 Updated Piazza Details&#10;15645-15646&#10;Updated PWCL Details | 15647"
+              ></textarea>
+              <div class="paste-actions">
+                <span class="muted small">One item per line. Today (HKT): <span id="hkt-today"></span></span>
+                <button id="btn-add-text" type="button" class="btn btn-primary btn-sm">Add &amp; classify</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Classified Items Panel -->
+        <section class="panel" aria-label="Classified items">
+          <div class="panel-header">
+            <div>
+              <h2>Items <span id="items-count" class="muted small"></span></h2>
+              <p class="panel-sub">Review detected types before processing. Nothing runs automatically.</p>
+            </div>
+            <div class="panel-actions">
+              <button id="btn-clear-items" type="button" class="btn btn-ghost btn-sm" disabled>Clear</button>
+              <button id="btn-process-all" type="button" class="btn btn-primary btn-sm" disabled>Process ready items</button>
+            </div>
+          </div>
+          <div id="items-list" class="items-list">
+            <div class="empty-state">
+              <p>No items queued yet. Drop PDF files or paste submission titles / reference numbers above.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Results Panel -->
+        <section id="results-panel" class="panel" hidden aria-label="Processed outputs">
+          <div class="panel-header">
+            <div>
+              <h2>Ready to save</h2>
+              <p class="panel-sub">Files remain local. For final cover letters, open the <code>.docx</code> in Microsoft Word and choose <strong>File &gt; Save As &gt; PDF</strong>.</p>
+            </div>
+            <div class="panel-actions">
+              <button id="btn-pick-folder" type="button" class="btn btn-secondary btn-sm">Choose folder…</button>
+              <button id="btn-download-zip" type="button" class="btn btn-secondary btn-sm">Download all (.zip)</button>
+              <button id="btn-clear-results" type="button" class="btn btn-ghost btn-sm">Clear</button>
+            </div>
+          </div>
+          <div id="results-list" class="results-list"></div>
+        </section>
+      </section>
+
+      <!-- Side Column: Pending FIFO Queue -->
+      <aside id="queue-drawer" class="panel queue-panel" aria-label="Pending cover letter queue">
+        <div class="panel-header">
+          <div>
+            <h2>Pending Queue</h2>
+            <p class="panel-sub">FIFO cover-letter drafts waiting for reference numbers.</p>
+          </div>
+        </div>
+        <div id="queue-list" class="queue-list"></div>
+        <div class="queue-footer">
+          <label for="quick-ref-input" class="field-label">Assign reference number(s)</label>
+          <div class="input-row">
+            <input id="quick-ref-input" type="text" class="input" placeholder="e.g. 15645 or 15645-15646" />
+            <button id="btn-assign-refs" type="button" class="btn btn-primary btn-sm">Assign</button>
+          </div>
+          <p class="muted small">Oldest draft receives the lowest number. Empty queue is never invented.</p>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Preview / Adjust Modal -->
+  <div id="preview-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="preview-modal-title">
+    <div class="modal modal-xl">
+      <div class="modal-header">
+        <div>
+          <h3 id="preview-modal-title">Preview</h3>
+          <p id="preview-modal-sub" class="muted small"></p>
+        </div>
+        <button id="btn-preview-close" type="button" class="btn btn-ghost btn-sm" aria-label="Close preview">✕</button>
+      </div>
+      <div id="preview-modal-body" class="modal-body"></div>
+      <div id="preview-modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Stage 2 Assignment Confirmation Modal -->
+  <div id="assign-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="assign-modal-title">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <div>
+          <h3 id="assign-modal-title">Confirm Reference Number Assignment</h3>
+          <p class="muted small">Oldest draft receives the lowest reference number. Review or swap before finalizing.</p>
+        </div>
+        <button id="btn-assign-close" type="button" class="btn btn-ghost btn-sm" aria-label="Close">✕</button>
+      </div>
+      <div id="assign-modal-body" class="modal-body"></div>
+      <div class="modal-footer">
+        <button id="btn-assign-cancel" type="button" class="btn btn-secondary">Cancel</button>
+        <button id="btn-assign-confirm" type="button" class="btn btn-primary">Confirm &amp; generate final .docx</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- History Modal -->
+  <div id="history-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="history-modal-title">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 id="history-modal-title">Processing History</h3>
+          <p class="muted small">Stores metadata and SHA-256 hashes only (no output files cached).</p>
+        </div>
+        <button id="btn-history-close" type="button" class="btn btn-ghost btn-sm" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="history-toolbar">
+          <input id="history-search" type="search" class="input" placeholder="Search filename, title, or reference…" />
+          <div class="btn-group">
+            <button id="btn-export-csv" type="button" class="btn btn-secondary btn-sm">Export CSV</button>
+            <button id="btn-export-json" type="button" class="btn btn-secondary btn-sm">Export JSON</button>
+          </div>
+        </div>
+        <div id="history-table-wrap" class="table-wrap"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Setup Pack / Project / Backup Modal -->
+  <div id="settings-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 id="settings-modal-title">Setup Pack, Projects &amp; Backup</h3>
+          <p class="muted small">All configs, templates, and signature images are stored only in your browser's IndexedDB.</p>
+        </div>
+        <button id="btn-settings-close" type="button" class="btn btn-ghost btn-sm" aria-label="Close">✕</button>
+      </div>
+      <div id="settings-modal-body" class="modal-body">
+        <div class="settings-tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-tab="pack">Setup Pack &amp; Backup</button>
+          <button type="button" class="tab-btn" data-tab="builder">Create Setup Pack</button>
+          <button type="button" class="tab-btn" data-tab="project">Project Settings</button>
+        </div>
+
+        <div id="tab-pack" class="tab-panel active"></div>
+        <div id="tab-builder" class="tab-panel" hidden></div>
+        <div id="tab-project" class="tab-panel" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
