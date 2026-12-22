@@ -1,6 +1,6 @@
 // Offline-first transparent Service Worker cache.
 // Caches only app shell assets; never touches user documents or IndexedDB.
-const CACHE_NAME = 'anderson-workflow-v2';
+const CACHE_NAME = 'anderson-workflow-v3';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

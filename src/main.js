@@ -226,9 +226,12 @@ async function handlePdfFiles(fileList) {
       detectedType: 'unsure',
       userType: 'unsure',
       manualOverride: false,
-      reason: 'Analyzing PDF…',
+      reason: 'Reading PDF pages…',
       usedOcr: false,
       status: 'classifying',
+      progressPct: 15,
+      progressLabel: 'Reading PDF…',
+      errorMessage: '',
       analysis: null,
       customPlacements: null,
     };
@@ -242,6 +245,9 @@ async function handlePdfFiles(fileList) {
       let combinedText = '';
       let firstPageSize = null;
       for (let p = 1; p <= pagesToRead; p++) {
+        item.progressPct = Math.round((p / pagesToRead) * 50);
+        item.progressLabel = `Reading page ${p}/${pagesToRead}…`;
+        renderItems();
         const info = await extractPageTextItems(pdfDoc, p);
         if (p === 1) firstPageSize = { width: info.widthPt, height: info.heightPt };
         combinedText += ' ' + info.fullText;
@@ -250,9 +256,11 @@ async function handlePdfFiles(fileList) {
       let cls = classifyPdfFromText(combinedText, pageCount, firstPageSize);
       if (cls.detectedType === 'unsure' && combinedText.trim().length < 40) {
         item.reason = 'Scanned PDF — running local OCR…';
-        renderItems();
         let ocrText = '';
         for (let p = 1; p <= pagesToRead; p++) {
+          item.progressPct = 50 + Math.round((p / pagesToRead) * 45);
+          item.progressLabel = `OCR page ${p}/${pagesToRead}…`;
+          renderItems();
           const rendered = await renderPageToCanvas(pdfDoc, p, 150);
           try {
             const res = await runOcrOnCanvas(rendered.canvas);
@@ -270,11 +278,16 @@ async function handlePdfFiles(fileList) {
       item.userType = cls.detectedType === 'notInputCoverLetter' ? 'ignore' : cls.detectedType;
       item.reason = cls.reason + (item.usedOcr ? ' (via local OCR)' : '');
       item.status = 'ready';
+      item.progressPct = 100;
+      item.progressLabel = '';
     } catch (err) {
       item.detectedType = 'unsure';
       item.userType = 'unsure';
       item.reason = `Could not inspect PDF: ${err.message}`;
+      item.errorMessage = err.message;
       item.status = 'ready';
+      item.progressPct = 0;
+      item.progressLabel = '';
     }
     renderItems();
   }
@@ -352,12 +365,36 @@ function renderItems() {
 
       const stageBadge =
         item.status === 'classifying'
-          ? '<span class="mini-stage stage-review">Analyzing…</span>'
-          : item.userType === 'unsure'
-            ? '<span class="status-badge status-warn">Pick type</span>'
-            : item.userType === 'ignore'
-              ? '<span class="status-badge">Ignored</span>'
-              : '<span class="mini-stage stage-review">Step 2 · Ready</span>';
+          ? '<span class="mini-stage stage-processing"><span class="spinner-dot"></span>Analyzing…</span>'
+          : item.status === 'processing'
+            ? '<span class="mini-stage stage-processing"><span class="spinner-dot"></span>Processing…</span>'
+            : item.status === 'error'
+              ? '<span class="mini-stage stage-error">✕ Failed</span>'
+              : item.status === 'done'
+                ? '<span class="mini-stage stage-done">✓ Done</span>'
+                : item.userType === 'unsure'
+                  ? '<span class="status-badge status-warn">Pick type</span>'
+                  : item.userType === 'ignore'
+                    ? '<span class="status-badge">Ignored</span>'
+                    : '<span class="mini-stage stage-review">Step 2 · Ready</span>';
+
+      const showProgress = item.status === 'classifying' || item.status === 'processing';
+      const pct = Math.max(0, Math.min(100, item.progressPct ?? 0));
+      const progressHtml = showProgress
+        ? `<div class="doc-progress-wrap" aria-live="polite">
+             <div class="doc-progress-track">
+               <div class="doc-progress-fill" style="width:${pct}%"></div>
+             </div>
+             <span class="doc-progress-label">${escapeHtml(item.progressLabel || `${pct}%`)}</span>
+           </div>`
+        : '';
+
+      const errorHtml =
+        item.status === 'error' && item.errorMessage
+          ? `<div class="inline-warning" style="border-color:var(--danger-border);background:var(--danger-soft);color:var(--danger);">
+               <span><strong>Error:</strong> ${escapeHtml(item.errorMessage)}</span>
+             </div>`
+          : '';
 
       const dupHtml = item.duplicateOf
         ? `<div class="inline-warning">
@@ -395,17 +432,19 @@ function renderItems() {
               </div>
             </div>
             <div class="doc-actions">
-              <select class="select select-compact" data-action="change-type" data-id="${item.id}" aria-label="Document type">
+              <select class="select select-compact" data-action="change-type" data-id="${item.id}" aria-label="Document type" ${item.status === 'processing' ? 'disabled' : ''}>
                 ${optionsHtml(item.userType)}
               </select>
               ${
                 isPdf && isSigningJob
-                  ? `<button type="button" class="btn btn-secondary btn-sm" data-action="preview-item" data-id="${item.id}">Adjust</button>`
+                  ? `<button type="button" class="btn btn-secondary btn-sm" data-action="preview-item" data-id="${item.id}" ${item.status === 'processing' ? 'disabled' : ''}>Adjust</button>`
                   : ''
               }
-              <button type="button" class="btn btn-danger-ghost btn-sm" data-action="remove-item" data-id="${item.id}" title="Remove">✕</button>
+              <button type="button" class="btn btn-danger-ghost btn-sm" data-action="remove-item" data-id="${item.id}" title="Remove" ${item.status === 'processing' ? 'disabled' : ''}>✕</button>
             </div>
           </div>
+          ${progressHtml}
+          ${errorHtml}
           ${dupHtml}
           ${warnNotInput}
         </div>
@@ -673,13 +712,19 @@ function renderResults() {
 async function processReadyItems() {
   const project = getProject();
   const readyItems = state.items.filter(
-    (i) => i.status === 'ready' && i.userType !== 'ignore' && i.userType !== 'unsure'
+    (i) =>
+      (i.status === 'ready' || i.status === 'error') &&
+      i.userType !== 'ignore' &&
+      i.userType !== 'unsure'
   );
   if (readyItems.length === 0) return;
 
   const btn = $('#btn-process-all');
   btn.disabled = true;
-  btn.textContent = 'Processing…';
+  const total = readyItems.length;
+  let completed = 0;
+  let succeeded = 0;
+  let failed = 0;
 
   const stage2Requests = [];
   const remaining = [];
@@ -690,8 +735,20 @@ async function processReadyItems() {
       continue;
     }
 
+    completed++;
+    btn.textContent = `Processing ${completed}/${total}…`;
+    item.status = 'processing';
+    item.errorMessage = '';
+    item.progressPct = 10;
+    item.progressLabel = 'Starting…';
+    renderItems();
+
     try {
       if (item.userType === 'coverLetterStage1') {
+        item.progressPct = 35;
+        item.progressLabel = 'Updating cover letter .docx…';
+        renderItems();
+
         const templateBytes = await getTemplateBytes(project);
         const draft = await createStage1Draft({
           templateBytes,
@@ -699,6 +756,10 @@ async function processReadyItems() {
           issueDate: item.issueDate || null,
           projectConfig: project,
         });
+        item.progressPct = 80;
+        item.progressLabel = 'Checking & queueing…';
+        renderItems();
+
         const inspected = await inspectCoverLetterDocx(draft.bytes);
         const outName = item.outputFilename || draft.filename;
         const qa = checkCoverLetter({
@@ -738,7 +799,15 @@ async function processReadyItems() {
           checks: qa.checks,
           summary: draft.meta.ourRef,
         });
+        item.progressPct = 100;
+        item.status = 'done';
+        succeeded++;
+        renderResults();
       } else if (item.userType === 'coverLetterCombined') {
+        item.progressPct = 30;
+        item.progressLabel = 'Building Stage 1 draft…';
+        renderItems();
+
         const templateBytes = await getTemplateBytes(project);
         const draft = await createStage1Draft({
           templateBytes,
@@ -746,6 +815,10 @@ async function processReadyItems() {
           issueDate: item.issueDate || null,
           projectConfig: project,
         });
+        item.progressPct = 65;
+        item.progressLabel = `Applying ref #${item.refNumber}…`;
+        renderItems();
+
         const finalDoc = await applyStage2Ref({
           draftBytes: draft.bytes,
           refNumber: item.refNumber,
@@ -781,9 +854,19 @@ async function processReadyItems() {
           checks: qa.checks,
           summary: finalDoc.meta.ourRef,
         });
+        item.progressPct = 100;
+        item.status = 'done';
+        succeeded++;
+        renderResults();
       } else if (item.userType === 'coverLetterStage2') {
+        item.progressPct = 100;
+        item.status = 'done';
         stage2Requests.push(item);
       } else if (['designDrawing', 'checkCert', 'iceCert'].includes(item.userType)) {
+        item.progressPct = 12;
+        item.progressLabel = 'Detecting signature anchor…';
+        renderItems();
+
         const sigInfo = await getSignatureInfo(project);
         const analysis =
           item.analysis ||
@@ -815,7 +898,11 @@ async function processReadyItems() {
           );
           if (!proceed) {
             item.analysis = analysis;
+            item.status = 'ready';
+            item.progressPct = 0;
+            item.progressLabel = '';
             remaining.push(item);
+            renderItems();
             continue;
           }
         }
@@ -826,7 +913,16 @@ async function processReadyItems() {
           sigInfo,
           placements,
           dpi: analysis.dpi,
+          onProgress: ({ page, total: totalPages }) => {
+            item.progressPct = 15 + Math.round((page / totalPages) * 75);
+            item.progressLabel = `Signing page ${page}/${totalPages}…`;
+            renderItems();
+          },
         });
+        item.progressPct = 94;
+        item.progressLabel = 'Checking output PDF…';
+        renderItems();
+
         const qa = await checkSignedPdf({
           inputFilename: item.inputName,
           outputFilename: outFilename,
@@ -855,10 +951,20 @@ async function processReadyItems() {
           checks: qa.checks,
           summary: `${signedCount}/${signed.pageCount}p · ${signed.dpi} DPI`,
         });
+        item.progressPct = 100;
+        item.status = 'done';
+        succeeded++;
+        renderResults();
       }
     } catch (err) {
-      showToast(`${item.inputName}: ${err.message}`, 'error', 6000);
+      failed++;
+      item.status = 'error';
+      item.progressPct = 0;
+      item.progressLabel = '';
+      item.errorMessage = err.message || 'Unknown error';
+      showToast(`${item.inputName}: ${item.errorMessage}`, 'error', 6000);
       remaining.push(item);
+      renderItems();
     }
   }
 
@@ -869,6 +975,16 @@ async function processReadyItems() {
   renderItems();
   renderQueue();
   renderResults();
+
+  if (succeeded > 0 || failed > 0) {
+    showToast(
+      failed > 0
+        ? `Batch finished: ${succeeded} done, ${failed} failed (check red row above).`
+        : `Done! Processed ${succeeded} item${succeeded === 1 ? '' : 's'}.`,
+      failed > 0 ? 'error' : 'success',
+      4500
+    );
+  }
 
   if (stage2Requests.length > 0) {
     const allRefNums = stage2Requests.flatMap((r) => r.refNumbers || []);
