@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { detectIceCertAnchor, dedupeHorizontalLines } from '../src/pdf/anchors.js';
+import { detectDesignDrawingAnchor, detectCheckCertAnchor, detectIceCertAnchor, dedupeHorizontalLines } from '../src/pdf/anchors.js';
 
 const A4_W = 595.28;
 const A4_H = 841.89;
@@ -196,11 +196,80 @@ describe('detectIceCertAnchor (v6)', () => {
   });
 });
 
+describe('Signature placement on different layouts', () => {
+  const scan = (items, rules) => ({
+    textInfo: { items, fullText: items.map(item => item.str).join(' ') },
+    widthPt: A4_W, heightPt: A4_H, sigAspect: SIG_ASPECT,
+    ctx: makeFakeCtx(A4_W, A4_H, 2, rules), scale: 2,
+  });
+  const rule = (x0Pt, x1Pt, yPt) => ({ x0Pt, x1Pt, yPt });
+
+  it.each([[40, 100], [330, 610]])('follows a shifted checker block at %i, %i', (x, y) => {
+    const result = detectDesignDrawingAnchor(scan([
+      textItem('STRUCTURAL DESIGN CHECKER', x, y, 155),
+      textItem('Cheung Yiu Sun', x + 30, y + 80, 90),
+    ], [rule(x, x + 156, y + 15), rule(x, x + 156, y + 68)]));
+    expect(result.shouldSign).toBe(true);
+    expect(result.xPt).toBeCloseTo(x + 17.5, 0);
+    expect(result.lineYPt).toBeCloseTo(y + 68, 0);
+    expect(result.confidence).toBe('high');
+  });
+
+  it('requires review when two drawing blocks are equally plausible', () => {
+    const result = detectDesignDrawingAnchor(scan([
+      textItem('STRUCTURAL DESIGN CHECKER', 80, 80, 155),
+      textItem('STRUCTURAL DESIGN CHECKER', 80, 300, 155),
+    ], [rule(80, 236, 140), rule(80, 236, 360)]));
+    expect(result.shouldSign).toBe(false);
+    expect(result.needsManualCheck).toBe(true);
+  });
+
+  it('does not assume a position from sheet dimensions alone', () => {
+    const result = detectDesignDrawingAnchor({
+      widthPt: 2384, heightPt: 1684, sigAspect: SIG_ASPECT,
+      textInfo: { items: [textItem('STRUCTURAL DESIGN CHECKER', 200, 150, 155)] },
+    });
+    expect(result.shouldSign).toBe(false);
+  });
+
+  it('matches a split firm name even with an unrelated date in another column', () => {
+    const result = detectCheckCertAnchor(scan([
+      textItem("Design Checker's Certification", 55, 184, 135),
+      textItem('Signed for :', 175, 297, 48),
+      textItem('Wilson &', 260, 320, 40),
+      textItem('Associates Ltd.', 300, 320, 80),
+      textItem('Date', 520, 320, 20),
+    ], [rule(28, 128, 306), rule(235, 410, 306)]));
+    expect(result.shouldSign).toBe(true);
+    expect(result.xPt + result.widthPt / 2).toBeCloseTo(320, 0);
+    expect(result.lineYPt).toBeCloseTo(306, 0);
+  });
+
+  it('locates an ICE signing block shifted up and to the right', () => {
+    const result = detectIceCertAnchor(scan([
+      textItem('Signed:', 300, 270, 35),
+      textItem('Date:', 525, 270, 30),
+      textItem('Cheung Yiu Sun', 360, 298, 72),
+      textItem('Wilson & Associates Ltd.', 300, 322, 130),
+    ], [rule(340, 480, 280)]));
+    expect(result.shouldSign).toBe(true);
+    expect(result.xPt + result.widthPt / 2).toBeCloseTo(396, 0);
+    expect(result.lineYPt).toBeCloseTo(280, 0);
+  });
+
+  it('rejects a contractor-only signature line', () => {
+    const result = detectIceCertAnchor(scan([
+      textItem('Signed:', 45, 575, 35), textItem('Name: Chan', 50, 600, 100),
+    ], [rule(88, 220, 585)]));
+    expect(result.shouldSign).toBe(false);
+  });
+});
+
 describe('service worker & private asset guardrails', () => {
-  it('uses CACHE_NAME anderson-workflow-v6 and network-first fetch handler', () => {
+  it('uses CACHE_NAME anderson-workflow-v8 and network-first fetch handler', () => {
     const swPath = path.resolve(process.cwd(), 'public/sw.js');
     const sw = fs.readFileSync(swPath, 'utf8');
-    expect(sw).toContain("const CACHE_NAME = 'anderson-workflow-v6';");
+    expect(sw).toContain("const CACHE_NAME = 'anderson-workflow-v8';");
     expect(sw).toMatch(/fetch\(request\)[\s\S]*caches\.match\(request\)/);
     expect(sw).toContain("url.protocol !== 'http:' && url.protocol !== 'https:'");
     expect(sw).toContain('url.origin !== self.location.origin');

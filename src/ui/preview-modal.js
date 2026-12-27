@@ -6,6 +6,7 @@
  */
 
 import { loadPdfDocument, renderPageToCanvas, releaseCanvas } from '../pdf/renderer.js';
+import { measureInkDensity } from '../pdf/anchors.js';
 import { renderDocxPreview } from '../docx/preview.js';
 import { $, escapeHtml } from './dom.js';
 
@@ -21,6 +22,8 @@ export async function openPdfAdjustModal({
   pdfBytes,
   analysis,
   sigInfo,
+  previous,
+  inkThreshold = 0.015,
   onSavePlacements,
 }) {
   const modal = $('#preview-modal');
@@ -28,7 +31,7 @@ export async function openPdfAdjustModal({
   const footer = $('#preview-modal-footer');
   $('#preview-modal-title').textContent = `Preview & Adjust Signature — ${title}`;
   $('#preview-modal-sub').textContent =
-    `${analysis.pageCount} page(s) · Flatten at ${analysis.dpi} DPI · Drag box to nudge or drag corner to resize.`;
+    `${analysis.pageCount} page(s) · Flatten at ${analysis.dpi} DPI · Click a signing field to place the signature. Drag to move or resize.`;
 
   // Working copy of placements
   const working = analysis.pages.map((p) => ({
@@ -46,8 +49,19 @@ export async function openPdfAdjustModal({
     inkDensity: p.placement.inkDensity || 0,
   }));
 
-  const firstSignedIdx = working.findIndex((w) => w.shouldSign);
-  let activePageIdx = firstSignedIdx >= 0 ? firstSignedIdx : 0;
+  if (previous) {
+    for (const w of working) {
+      const saved = previous.find(item => item.pageNumber === w.pageNumber);
+      if (saved) Object.assign(w, {
+        shouldSign: saved.shouldSign, xPt: saved.xPt, yPt: saved.yPt,
+        sigWidthPt: saved.widthPt, sigHeightPt: saved.heightPt,
+        confidence: 'manual', reason: 'Previously adjusted position.',
+      });
+    }
+  }
+  const reviewIdx = previous ? -1 : analysis.pages.findIndex(page => page.placement.needsManualCheck);
+  const firstSignedIdx = working.findIndex(w => w.shouldSign);
+  let activePageIdx = reviewIdx >= 0 ? reviewIdx : Math.max(0, firstSignedIdx);
 
   const pdfDoc = await loadPdfDocument(pdfBytes);
 
@@ -78,7 +92,6 @@ export async function openPdfAdjustModal({
   const sigDataUrl = sigInfo.canvas.toDataURL('image/png');
   $('#sig-overlay-img').src = sigDataUrl;
 
-  let displayScale = 1;
   let currentRenderedCanvas = null;
 
   function renderSidebar() {
@@ -90,7 +103,7 @@ export async function openPdfAdjustModal({
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
           <strong>Page ${w.pageNumber}</strong>
           <span class="status-badge ${w.shouldSign ? (w.likelyAlreadySigned ? 'status-warn' : 'status-accent') : ''}" style="font-size:10.5px;padding:1px 6px;">
-            ${w.shouldSign ? (w.likelyAlreadySigned ? 'Check ink' : 'Sign') : 'Skip'}
+            ${w.shouldSign ? (w.likelyAlreadySigned ? 'Check ink' : 'Sign') : (analysis.pages[i].placement.needsManualCheck ? 'Review' : 'Skip')}
           </span>
         </div>
         <span class="muted small">${Math.round(w.widthPt)} × ${Math.round(w.heightPt)} pt</span>
@@ -106,17 +119,34 @@ export async function openPdfAdjustModal({
     });
   }
 
+  function constrain(w) {
+    w.sigWidthPt = Math.min(w.widthPt, w.heightPt / sigInfo.aspectRatio, Math.max(10, w.sigWidthPt));
+    w.sigHeightPt = w.sigWidthPt * sigInfo.aspectRatio;
+    w.xPt = Math.min(w.widthPt - w.sigWidthPt, Math.max(0, w.xPt));
+    w.yPt = Math.min(w.heightPt - w.sigHeightPt, Math.max(0, w.yPt));
+  }
+
+  function recheckInk(w) {
+    if (!w.shouldSign || !currentRenderedCanvas) return;
+    const ctx = currentRenderedCanvas.getContext('2d');
+    w.inkDensity = measureInkDensity(ctx, currentRenderedCanvas.width / w.widthPt, {
+      xPt: w.xPt, yPt: w.yPt, widthPt: w.sigWidthPt, heightPt: w.sigHeightPt,
+    });
+    w.likelyAlreadySigned = w.inkDensity >= inkThreshold;
+  }
+
   function syncOverlay(w) {
+    constrain(w);
     const overlay = $('#sig-overlay');
     if (!w.shouldSign) {
       overlay.hidden = true;
       return;
     }
     overlay.hidden = false;
-    overlay.style.left = `${w.xPt * displayScale}px`;
-    overlay.style.top = `${w.yPt * displayScale}px`;
-    overlay.style.width = `${w.sigWidthPt * displayScale}px`;
-    overlay.style.height = `${w.sigHeightPt * displayScale}px`;
+    overlay.style.left = (100 * w.xPt / w.widthPt) + '%';
+    overlay.style.top = (100 * w.yPt / w.heightPt) + '%';
+    overlay.style.width = (100 * w.sigWidthPt / w.widthPt) + '%';
+    overlay.style.height = (100 * w.sigHeightPt / w.heightPt) + '%';
   }
 
   function renderControls(w) {
@@ -126,7 +156,7 @@ export async function openPdfAdjustModal({
         <div class="inline-warning" style="margin-bottom:10px;">
           <span><strong>Warning:</strong> Dark ink was detected in this signature box (${(w.inkDensity * 100).toFixed(1)}%). This PDF may already be signed — verify before saving.</span>
         </div>`;
-    } else if (w.shouldSign && w.confidence === 'low') {
+    } else if (w.confidence === 'medium' || analysis.pages[w.pageNumber - 1].placement.needsManualCheck) {
       warnBox.innerHTML = `
         <div class="inline-warning" style="margin-bottom:10px;">
           <span>${escapeHtml(w.reason)}</span>
@@ -149,6 +179,8 @@ export async function openPdfAdjustModal({
 
     $('#chk-sign-page').addEventListener('change', (e) => {
       w.shouldSign = e.target.checked;
+      constrain(w);
+      recheckInk(w);
       renderSidebar();
       renderControls(w);
       syncOverlay(w);
@@ -161,17 +193,31 @@ export async function openPdfAdjustModal({
       w.sigHeightPt = newW * sigInfo.aspectRatio;
       syncOverlay(w);
     };
+    controls.onchange = event => {
+      if (event.target.type !== 'number') return;
+      recheckInk(w);
+      renderControls(w);
+      renderSidebar();
+    };
     $('#inp-x').addEventListener('input', onNumChange);
     $('#inp-y').addEventListener('input', onNumChange);
     $('#inp-w').addEventListener('input', onNumChange);
   }
 
+  let renderVersion = 0;
+
   async function renderActivePage() {
+    const version = ++renderVersion;
+    $('#sig-overlay').hidden = true;
+    $('#preview-canvas').style.visibility = 'hidden';
+    $('#btn-prev-apply').disabled = true;
+    $('#adjust-controls').replaceChildren();
     renderSidebar();
     const w = working[activePageIdx];
-    const targetDpi = w.widthPt > 1400 ? 36 : 96;
+    const targetDpi = Math.min(144, 72 * 2300 / Math.max(w.widthPt, w.heightPt));
     const rendered = await renderPageToCanvas(pdfDoc, w.pageNumber, targetDpi);
 
+    if (version !== renderVersion) return releaseCanvas(rendered.canvas);
     if (currentRenderedCanvas) releaseCanvas(currentRenderedCanvas);
     currentRenderedCanvas = rendered.canvas;
 
@@ -181,19 +227,33 @@ export async function openPdfAdjustModal({
     canvas.width = Math.round(rendered.canvas.width * fitRatio);
     canvas.height = Math.round(rendered.canvas.height * fitRatio);
     const ctx = canvas.getContext('2d');
+    canvas.style.visibility = 'visible';
+    $('#btn-prev-apply').disabled = false;
     ctx.drawImage(rendered.canvas, 0, 0, canvas.width, canvas.height);
-    displayScale = canvas.width / w.widthPt;
 
     renderControls(w);
     syncOverlay(w);
   }
 
-  // Drag / Resize handlers
+  // Drag / resize in page coordinates, including when the preview is scaled.
   const overlay = $('#sig-overlay');
   const handle = $('#sig-resize-handle');
   let dragMode = null;
   let startPointer = { x: 0, y: 0 };
   let startRect = { xPt: 0, yPt: 0, sigWidthPt: 0 };
+
+  $('#preview-canvas').addEventListener('click', (event) => {
+    const w = working[activePageIdx];
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    w.shouldSign = true;
+    w.xPt = (event.clientX - rect.left) * w.widthPt / rect.width - w.sigWidthPt / 2;
+    w.yPt = (event.clientY - rect.top) * w.heightPt / rect.height - w.sigHeightPt / 2;
+    syncOverlay(w);
+    recheckInk(w);
+    renderControls(w);
+    renderSidebar();
+  });
 
   overlay.addEventListener('pointerdown', (e) => {
     const w = working[activePageIdx];
@@ -208,8 +268,9 @@ export async function openPdfAdjustModal({
   overlay.addEventListener('pointermove', (e) => {
     if (!dragMode) return;
     const w = working[activePageIdx];
-    const dxPt = (e.clientX - startPointer.x) / displayScale;
-    const dyPt = (e.clientY - startPointer.y) / displayScale;
+    const bounds = $('#preview-canvas').getBoundingClientRect();
+    const dxPt = (e.clientX - startPointer.x) * w.widthPt / bounds.width;
+    const dyPt = (e.clientY - startPointer.y) * w.heightPt / bounds.height;
     if (dragMode === 'move') {
       w.xPt = Math.max(0, Math.min(w.widthPt - w.sigWidthPt, startRect.xPt + dxPt));
       w.yPt = Math.max(0, Math.min(w.heightPt - w.sigHeightPt, startRect.yPt + dyPt));
@@ -229,9 +290,14 @@ export async function openPdfAdjustModal({
 
   overlay.addEventListener('pointerup', () => {
     dragMode = null;
+    const w = working[activePageIdx];
+    recheckInk(w);
+    renderControls(w);
+    renderSidebar();
   });
 
   const cleanupAndClose = async () => {
+    renderVersion++;
     if (currentRenderedCanvas) releaseCanvas(currentRenderedCanvas);
     await pdfDoc.destroy().catch(() => {});
     closePreviewModal();
@@ -240,6 +306,14 @@ export async function openPdfAdjustModal({
   $('#btn-prev-cancel').onclick = cleanupAndClose;
   $('#btn-preview-close').onclick = cleanupAndClose;
   $('#btn-prev-apply').onclick = async () => {
+    if (!working.some(w => w.shouldSign)) {
+      $('#preview-warn-box').textContent = 'Select a page and click the signing field to place the signature.';
+      return;
+    }
+    const skipped = working.filter((w, i) => analysis.pages[i].placement.needsManualCheck && !w.shouldSign);
+    if (skipped.length && !window.confirm('Skip unconfirmed pages ' + skipped.map(w => w.pageNumber).join(', ') + '?')) return;
+    working.forEach(constrain);
+    recheckInk(working[activePageIdx]);
     onSavePlacements(
       working.map((w) => ({
         pageNumber: w.pageNumber,
@@ -275,7 +349,7 @@ export async function openDocxPreviewModal({ filename, docxBytes, inspected, sta
     </div>
     ${
       stage === 2
-        ? `<div class="word-note" style="margin-bottom:10px;">To produce the final PDF, open <code>${escapeHtml(filename)}</code> in Microsoft Word and choose <strong>File &gt; Save As &gt; PDF</strong> using the same base name.</div>`
+        ? `<div class="word-note" style="margin-bottom:10px;">The final PDF is generated locally. For exact Word pagination, export the DOCX from Microsoft Word.</div>`
         : ''
     }
     <div class="docx-preview-wrap" id="docx-preview-container">

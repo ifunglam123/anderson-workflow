@@ -1,8 +1,8 @@
 /**
- * Per-document animated horizontal flowline rail component.
+ * Per-document horizontal flowline rail component.
  * Renders distinct work paths for:
  *  - Cover Letter (2-stage): Input -> Stage 1 -> Save Draft -> Wait Ref # -> Stage 2 -> Done
- *  - Cover Letter (1-step):  Input -> Generate -> Save .docx -> Done
+ *  - Cover Letter (1-step):  Input -> Generate -> Save .docx/.pdf -> Done
  *  - PDF Signing:            Upload -> Detect -> Sign & Flatten -> Save PDF
  */
 
@@ -15,12 +15,12 @@ export const FLOW_PATHS = {
     { key: 'saveDraft', label: 'Save Draft' },
     { key: 'waitRef', label: 'Wait Ref #' },
     { key: 'stage2', label: 'Stage 2' },
-    { key: 'done', label: 'Done' },
+    { key: 'done', label: 'Save .docx/.pdf' },
   ],
   coverLetterCombined: [
     { key: 'input', label: 'Input' },
     { key: 'generate', label: 'Generate' },
-    { key: 'saveFinal', label: 'Save .docx' },
+    { key: 'saveFinal', label: 'Save .docx/.pdf' },
     { key: 'done', label: 'Done' },
   ],
   pdfSigning: [
@@ -106,7 +106,7 @@ export function computeFlowState(item) {
     return { pathKey, steps, activeIdx: 4, mode: 'processing', connectorPct: item.progressPct ?? 60 };
   }
   if (item.status === 'readyToSave') {
-    // Stage 2 final .docx ready to download
+    // Stage 2 DOCX and PDF ready to download
     return { pathKey, steps, activeIdx: 5, mode: 'waiting', connectorPct: 100 };
   }
   // saved / done
@@ -114,7 +114,7 @@ export function computeFlowState(item) {
 }
 
 /**
- * Render the animated horizontal node rail for one document card.
+ * Render the horizontal node rail for one document card.
  */
 export function renderDocRail(item) {
   const { steps, activeIdx, mode, connectorPct } = computeFlowState(item);

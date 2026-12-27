@@ -1,6 +1,6 @@
 /**
  * Dynamic signature anchor detection for Anderson PDF workflows:
- *  - designDrawing: standard A1 (2384x1684 pt) fixed rule + dynamic fallback
+ *  - designDrawing: checker title, nearby engineer and measured line
  *  - checkCert: Appendix 9A Section 4 "Signed for :" underline + "Wilson & Associates Ltd." midpoint
  *  - iceCert: Part 2 second "Signed:" underline + "Cheung Yiu Sun" midpoint
  * Also detects likely already-signed boxes via dark pixel density (Q5).
@@ -155,15 +155,23 @@ function findPhraseBoundsOnLine(line, phraseRegex) {
     }
   }
   // Check full joined line text
-  const joined = line.text;
+  const joined = line.items.map(i => i.str).join(' ');
   const m = joined.match(phraseRegex);
   if (m && m.index !== undefined) {
-    const ratio0 = m.index / Math.max(1, joined.length);
-    const ratio1 = (m.index + m[0].length) / Math.max(1, joined.length);
-    const totalW = line.x1 - line.x;
+    // Interpolate only within the matching items, preserving column gaps.
+    let offset = 0;
+    const hits = [];
+    for (const item of line.items) {
+      const start = Math.max(0, m.index - offset);
+      const end = Math.min(item.str.length, m.index + m[0].length - offset);
+      const unit = (item.x1 - item.x) / item.str.length;
+      if (end > start) hits.push([item.x + start * unit, item.x + end * unit]);
+      offset += item.str.length + 1;
+    }
+    if (!hits.length) return null;
     return {
-      x: line.x + ratio0 * totalW,
-      x1: line.x + ratio1 * totalW,
+      x: hits[0][0],
+      x1: hits.at(-1)[1],
       y: line.y,
       y1: line.y1,
       baselineY: line.baselineY,
@@ -172,218 +180,114 @@ function findPhraseBoundsOnLine(line, phraseRegex) {
   return null;
 }
 
-/**
- * Detect whether a page is a design drawing sheet and compute placement.
- */
-export function detectDesignDrawingAnchor({ textInfo, widthPt, heightPt, sigAspect, ctx, scale, cfg }) {
-  const lower = (textInfo.fullText || '').toLowerCase();
-  const isDrawing =
-    lower.includes('structural design checker') ||
-    (lower.includes('cheung yiu sun') && lower.includes('rse 38/06'));
+function review(reason, suggestion = {}) {
+  return { ...suggestion, shouldSign: false, needsManualCheck: true, confidence: 'low', reason };
+}
 
-  if (!isDrawing) {
-    return { shouldSign: false, reason: 'No STRUCTURAL DESIGN CHECKER title block found.' };
-  }
+// Find rules in document coordinates. Restrict the scan to the local block so
+// adjacent columns and page borders cannot compete with the signing line.
+function nearbyRules(ctx, scale, center, top, bottom, radius, minLength) {
+  if (!ctx || !scale || bottom <= top) return [];
+  const runs = findHorizontalLines(ctx, {
+    x0: (center - radius) * scale, x1: (center + radius) * scale,
+    y0: top * scale, y1: bottom * scale,
+  }, 175, minLength * scale);
+  return dedupeHorizontalLines(runs.filter(run =>
+    run.x0 <= center * scale && run.x1 >= center * scale &&
+    run.length < (radius * 2 - 3) * scale &&
+    run.yEnd - run.yStart <= 4 * scale
+  ), 3 * scale).map(run => ({
+    left: run.x0 / scale, right: run.x1 / scale, y: run.y / scale,
+    length: run.length / scale,
+  }));
+}
 
-  const std = cfg?.standardSheet || { widthPt: 2384, heightPt: 1684 };
-  const place = cfg?.standardPlacement || {
-    widthPt: 86,
-    xPt: 2120,
-    bottomPt: 214.0,
-    lineYPt: 216.1,
-    lineXPt: [2107, 2263],
+function linePlacement({ rule, center, width, gap, sigAspect, widthPt, heightPt, ctx, scale, reason }) {
+  const box = {
+    xPt: center - width / 2, yPt: rule.y - gap - width * sigAspect,
+    widthPt: width, heightPt: width * sigAspect, lineYPt: rule.y,
   };
-
-  const isStandardA1 = Math.abs(widthPt - std.widthPt) < 18 && Math.abs(heightPt - std.heightPt) < 18;
-  if (isStandardA1) {
-    const widthSig = place.widthPt;
-    const heightSig = widthSig * sigAspect;
-    const xPt = place.xPt;
-    const yPt = place.bottomPt - heightSig;
-    const density = ctx ? measureInkDensity(ctx, scale, { xPt, yPt, widthPt: widthSig, heightPt: heightSig }) : 0;
-    return {
-      shouldSign: true,
-      xPt,
-      yPt,
-      widthPt: widthSig,
-      heightPt: heightSig,
-      lineYPt: place.lineYPt,
-      confidence: 'high',
-      inkDensity: density,
-      reason: 'Standard A1 landscape sheet (STRUCTURAL DESIGN CHECKER)',
-    };
+  if (box.xPt < Math.max(0, rule.left) || box.xPt + width > Math.min(widthPt, rule.right)
+      || box.yPt < 0 || rule.y > heightPt) {
+    return review('The signature would extend beyond the detected field. Adjust its position.');
   }
-
-  // Dynamic fallback for non-standard sheet sizes: scale proportionally around checker text
-  const lines = groupTextLines(textInfo.items, 6);
-  const checkerLine = lines.find((l) => /structural\s*design\s*checker/i.test(l.text));
-  if (checkerLine && ctx) {
-    const searchRegion = {
-      x0: (checkerLine.x - 40) * scale,
-      y0: checkerLine.y1 * scale,
-      x1: Math.min(widthPt, checkerLine.x1 + 120) * scale,
-      y1: Math.min(heightPt, checkerLine.y1 + 90) * scale,
-    };
-    const hLines = findHorizontalLines(ctx, searchRegion, 150, 40 * scale);
-    const sigLine = hLines[0];
-    if (sigLine) {
-      const lineLenPt = sigLine.length / scale;
-      const lineYPt = sigLine.y / scale;
-      const widthSig = Math.min(100, Math.max(55, lineLenPt * 0.55));
-      const heightSig = widthSig * sigAspect;
-      const xPt = sigLine.x0 / scale + Math.max(8, (lineLenPt - widthSig) * 0.25);
-      const yPt = lineYPt - heightSig - 2.0;
-      const density = measureInkDensity(ctx, scale, { xPt, yPt, widthPt: widthSig, heightPt: heightSig });
-      return {
-        shouldSign: true,
-        xPt,
-        yPt,
-        widthPt: widthSig,
-        heightPt: heightSig,
-        lineYPt,
-        confidence: 'medium',
-        inkDensity: density,
-        reason: 'Dynamic anchor near STRUCTURAL DESIGN CHECKER (please confirm in preview)',
-      };
-    }
-  }
-
-  // Proportional A1 fallback
-  const sx = widthPt / std.widthPt;
-  const sy = heightPt / std.heightPt;
-  const widthSig = place.widthPt * sx;
-  const heightSig = widthSig * sigAspect;
   return {
-    shouldSign: true,
-    xPt: place.xPt * sx,
-    yPt: place.bottomPt * sy - heightSig,
-    widthPt: widthSig,
-    heightPt: heightSig,
-    lineYPt: place.lineYPt * sy,
-    confidence: 'low',
-    inkDensity: 0,
-    reason: 'Proportional fallback on non-standard sheet size — adjust manually if needed.',
+    ...box, shouldSign: true, confidence: 'high', reason,
+    inkDensity: measureInkDensity(ctx, scale, box),
   };
 }
 
-/**
- * Detect Section 4 Design Checker signature placement on Appendix 9A Check Cert.
- */
+export function detectDesignDrawingAnchor({ textInfo, widthPt, heightPt, sigAspect, ctx, scale, cfg }) {
+  const lines = groupTextLines(textInfo.items, 4);
+  const title = /structural\s*design\s*checker/i;
+  const headings = lines.map(line => findPhraseBoundsOnLine(line, title)).filter(Boolean);
+  const names = lines.map(line => findPhraseBoundsOnLine(line, /cheung\s*yiu\s*sun/i)).filter(Boolean);
+  const matches = [];
+  for (const heading of headings) {
+    const cx = (heading.x + heading.x1) / 2;
+    const unit = Math.max(0.4, Math.min(2, (heading.x1 - heading.x) / 155));
+    const name = names.find(n => n.y > heading.y && n.y < heading.y + 145 * unit &&
+      Math.abs((n.x + n.x1) / 2 - cx) < 92 * unit);
+    const rules = nearbyRules(ctx, scale, cx, heading.y1 + 1,
+      name?.y ?? heading.y1 + 95 * unit, 190 * unit, 65 * unit);
+    for (const rule of rules) {
+      const mid = (rule.left + rule.right) / 2;
+      if (Math.abs(mid - cx) > rule.length * 0.42 || rule.length > 275 * unit) continue;
+      const width = Math.min((cfg?.standardPlacement?.widthPt ?? 86) * unit, rule.length * 0.56);
+      if (rule.y - heading.y1 < width * sigAspect + 1) continue;
+      const named = name && name.x >= rule.left - 5 && name.x1 <= rule.right + 5;
+      const score = Math.abs(mid - cx) / rule.length + Math.abs(rule.length / unit - 156) / 320
+        + (named ? (name.y - rule.y) / (80 * unit) : 0.6);
+      matches.push({ rule, width, named, score });
+    }
+  }
+  matches.sort((a, b) => a.score - b.score);
+  const best = matches[0];
+  if (!best) return review('No clear signing line near the structural design checker. Select the field manually.');
+  const { rule, width } = best;
+  const result = linePlacement({
+    rule, width, center: rule.left + (rule.length - width) * 0.25 + width / 2,
+    gap: 2, sigAspect, widthPt, heightPt, ctx, scale,
+    reason: 'Located the checker title and signature line' + (best.named ? ' above the engineer’s name.' : '.'),
+  });
+  if (matches[1] && matches[1].score - best.score < 0.2) {
+    return review('Multiple checker lines match. Confirm the intended field.', result);
+  }
+  if (result.shouldSign && (!best.named || headings.length > 1)) result.confidence = 'medium';
+  return result;
+}
+
 export function detectCheckCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ctx, scale, cfg }) {
-  const lower = (textInfo.fullText || '').toLowerCase();
-  const isSection4 =
-    lower.includes("design checker's certification") ||
-    lower.includes('design checker’s certification') ||
-    (lower.includes('i/we certify that') && lower.includes('wilson'));
-
-  if (!isSection4) {
-    return { shouldSign: false, reason: 'Not the Section 4 Design Checker certification page.' };
-  }
-
-  const lines = groupTextLines(textInfo.items, 6);
-
-  // Locate "Wilson & Associates" below Section 4 / "Design Checker"
-  const checkerHeaderIdx = lines.findIndex((l) => /design\s*checker/i.test(l.text));
-  const searchStart = checkerHeaderIdx >= 0 ? checkerHeaderIdx : 0;
-
-  let wilsonBounds = null;
-  let signedForLine = null;
-
-  for (let i = searchStart; i < lines.length; i++) {
-    const l = lines[i];
-    if (!wilsonBounds && /wilson\s*&?\s*associates/i.test(l.text)) {
-      wilsonBounds = findPhraseBoundsOnLine(l, /wilson\s*&?\s*associates\s*(?:ltd\.?|limited)?/i) || {
-        x: l.x,
-        x1: l.x1,
-        y: l.y,
-        y1: l.y1,
-        baselineY: l.baselineY,
-      };
-      // Look upward up to 6 lines for "Signed for"
-      for (let j = i - 1; j >= Math.max(searchStart, i - 8); j--) {
-        if (/signed\s*for/i.test(lines[j].text)) {
-          signedForLine = lines[j];
-          break;
-        }
-      }
-      break;
+  const lines = groupTextLines(textInfo.items, 4);
+  const header = lines.find(line => /design\s*checker|i\/we certify/i.test(line.text));
+  const firms = lines.filter(line => !header || line.y > header.y)
+    .map(line => findPhraseBoundsOnLine(line, /wilson\s*&?\s*associates\s*(?:ltd\.?|limited)?/i))
+    .filter(Boolean);
+  const candidates = [];
+  for (const firm of firms) {
+    const center = (firm.x + firm.x1) / 2;
+    const label = lines.filter(line => line.y < firm.y && firm.y - line.y < 95)
+      .map(line => findPhraseBoundsOnLine(line, /signed\s*for\s*:?/i))
+      .filter(label => label && label.x < center && center - label.x < 285).at(-1);
+    const rules = nearbyRules(ctx, scale, center, label ? label.y - 5 : firm.y - 50,
+      firm.y, 210, 65);
+    for (const rule of rules) {
+      if (label && (rule.left < label.x1 - 12 || Math.abs(rule.y - label.baselineY) > 12)) continue;
+      if (!label && firm.y - rule.y > 32) continue;
+      candidates.push({ rule, center, label });
     }
   }
-
-  if (!wilsonBounds) {
-    return {
-      shouldSign: true,
-      xPt: widthPt * 0.25,
-      yPt: heightPt * 0.65,
-      widthPt: 80,
-      heightPt: 80 * sigAspect,
-      confidence: 'low',
-      inkDensity: 0,
-      reason: 'Could not locate "Wilson & Associates Ltd." text — place manually in preview.',
-    };
-  }
-
-  const wilsonCenterXPt = (wilsonBounds.x + wilsonBounds.x1) / 2;
-  const widthRatio = cfg?.widthRatioOfLine ?? 0.3125;
-  const gapPt = cfg?.gapAboveLinePt ?? 2.0;
-
-  // Scan canvas above Wilson & Associates Ltd. for the horizontal underline
-  let lineYPt = wilsonBounds.y - 4;
-  let lineWidthPt = 190;
-  let confidence = 'medium';
-
-  if (ctx) {
-    const regionTopPt = signedForLine ? signedForLine.y - 6 : wilsonBounds.y - 60;
-    const regionBottomPt = wilsonBounds.y + 4;
-    const regionLeftPt = Math.max(20, (signedForLine ? signedForLine.x : wilsonBounds.x - 100));
-    const regionRightPt = Math.min(widthPt - 20, Math.max(wilsonBounds.x1 + 120, wilsonCenterXPt + 150));
-
-    const hLines = findHorizontalLines(
-      ctx,
-      {
-        x0: regionLeftPt * scale,
-        y0: regionTopPt * scale,
-        x1: regionRightPt * scale,
-        y1: regionBottomPt * scale,
-      },
-      165,
-      45 * scale
-    );
-
-    // Pick horizontal line whose x-span covers wilsonCenterXPt and is closest above Wilson
-    const centerPx = wilsonCenterXPt * scale;
-    const candidates = hLines
-      .filter((hl) => hl.x0 - 20 * scale <= centerPx && hl.x1 + 20 * scale >= centerPx)
-      .sort((a, b) => b.y - a.y);
-
-    const best = candidates[0] || hLines.sort((a, b) => b.length - a.length)[0];
-    if (best) {
-      lineYPt = best.y / scale;
-      lineWidthPt = best.length / scale;
-      confidence = 'high';
-    }
-  }
-
-  const widthSig = lineWidthPt * widthRatio;
-  const heightSig = widthSig * sigAspect;
-  const xPt = wilsonCenterXPt - widthSig / 2;
-  const yPt = lineYPt - heightSig - gapPt;
-  const density = ctx ? measureInkDensity(ctx, scale, { xPt, yPt, widthPt: widthSig, heightPt: heightSig }) : 0;
-
-  return {
-    shouldSign: true,
-    xPt,
-    yPt,
-    widthPt: widthSig,
-    heightPt: heightSig,
-    lineYPt,
-    confidence,
-    inkDensity: density,
-    reason:
-      confidence === 'high'
-        ? 'Section 4 Design Checker underline & Wilson & Associates Ltd. midpoint'
-        : 'Centered above Wilson & Associates Ltd. (please confirm vertical line in preview)',
-  };
+  const labeled = candidates.filter(c => c.label);
+  const viable = labeled.length ? labeled : candidates;
+  if (viable.length !== 1) return review('Check the Signed for line above Wilson & Associates. No unique field was found.');
+  const { rule, center, label } = viable[0];
+  const result = linePlacement({
+    rule, center, width: Math.min(100, rule.length * (cfg?.widthRatioOfLine ?? 0.3125)),
+    gap: cfg?.gapAboveLinePt ?? 2, sigAspect, ctx, scale, widthPt, heightPt,
+    reason: 'Located the certification line above Wilson & Associates.',
+  });
+  if ((!label || !header) && result.shouldSign) result.confidence = 'medium';
+  return result;
 }
 
 /**
@@ -473,10 +377,8 @@ function findCheungYiuSunBounds(items, maxRightPt) {
     }
   }
 
-  if (wordParts.length === 0) return null;
-  const hasCheung = wordParts.some((p) => p.word.includes('cheung'));
-  const hasSun = wordParts.some((p) => p.word.includes('sun'));
-  if (!hasCheung && !hasSun && wordParts.length < 2) return null;
+  const words = wordParts.map(p => p.word).join(' ');
+  if (words !== 'cheung yiu sun') return null;
 
   return {
     x: Math.min(...wordParts.map((p) => p.x)),
@@ -493,9 +395,7 @@ function findCheungYiuSunBounds(items, maxRightPt) {
  *  - Identify the engineer's Signed: line by the "Wilson & Associates" text directly below it.
  *  - Read "Cheung Yiu Sun" word-by-word on the Name: line directly below that Signed: line,
  *    stripping leading/trailing underscores & whitespace for letter-only bounds.
- *  - Visually scan horizontal underlines in the left half of the A4 page
- *    (x in [0.06*W, 0.45*W], y in [0.55*H, 0.84*H], length in [0.16*W, 0.36*W])
- *    and deduplicate runs within 6 pt vertically (keeping the longest run per underline).
+ *  - Scan the engineer Signed: row and merge duplicate strokes within 6 pt.
  *  - Center horizontally on "Cheung Yiu Sun" letters if inside the underline span;
  *    otherwise center on (left + right) / 2 of the engineer's Signed: underline.
  *  - Place bottom ~2.6 pt (11 px @ 300 DPI) above the Signed: underline;
@@ -529,7 +429,7 @@ export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ct
     : null;
 
   // 2. Read "Cheung Yiu Sun" word-by-word on the Name: line directly below that Signed: line
-  const maxRightPt = dateLabelBounds ? dateLabelBounds.x : widthPt * 0.55;
+  const maxRightPt = dateLabelBounds ? dateLabelBounds.x : widthPt;
   let cheungBounds = null;
 
   if (targetSignedLine) {
@@ -552,7 +452,7 @@ export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ct
   }
 
   if (!cheungBounds) {
-    // Last-resort scan across items below Signed: (or whole page left half)
+    // Only use text between the selected row and the matching company.
     const fallbackItems = textInfo.items.filter((it) => {
       if (targetSignedLine && it.y <= targetSignedLine.y) return false;
       if (wilsonLine && it.y >= wilsonLine.y) return false;
@@ -561,44 +461,40 @@ export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ct
     cheungBounds = findCheungYiuSunBounds(fallbackItems, maxRightPt);
   }
 
-  // 3. Visually scan horizontal underlines in the left half of the A4 page & dedupe within 6 pt
+  // Follow shifted Signed: rows while preserving the engineer and Date: checks.
+  if (wilsonLines.length > 1 && !cheungBounds) return review('Several company labels match. Check the engineer field.');
+  if (!cheungBounds && (!wilsonLine || !targetSignedLine ||
+      wilsonLine.y - targetSignedLine.y > 120)) {
+    return review('Engineer identity is unclear. Check the Signed: field manually.');
+  }
   let sigUnderline = null;
-  if (ctx && scale > 0) {
-    const minLenPx = 0.16 * widthPt * scale;
-    const maxLenPx = 0.36 * widthPt * scale;
-    const region = {
-      x0: 0.06 * widthPt * scale,
-      y0: 0.55 * heightPt * scale,
-      x1: 0.45 * widthPt * scale,
-      y1: 0.84 * heightPt * scale,
-    };
-
-    const rawLines = findHorizontalLines(ctx, region, 165, minLenPx).filter(
-      (hl) => hl.length >= minLenPx && hl.length <= maxLenPx
-    );
-    const deduped = dedupeHorizontalLines(rawLines, 6 * scale);
-
-    if (deduped.length > 0) {
-      if (targetSignedLine) {
-        const signedRefY = (targetSignedLine.baselineY + 1) * scale;
-        const maxY = wilsonLine ? wilsonLine.y * scale : (targetSignedLine.y1 + 20) * scale;
-        const nearSigned = deduped
-          .filter((hl) => hl.y >= (targetSignedLine.y - 6) * scale && hl.y <= maxY)
-          .sort((a, b) => Math.abs(a.y - signedRefY) - Math.abs(b.y - signedRefY));
-        sigUnderline = nearSigned[0] || null;
-      }
-      if (!sigUnderline && wilsonLine) {
-        // Nearest underline strictly above Wilson & Associates (and above the Name: line if known)
-        const upperLimitY = cheungBounds ? cheungBounds.y * scale : wilsonLine.y * scale;
-        const above = deduped.filter((hl) => hl.y < upperLimitY);
-        if (above.length > 0) {
-          sigUnderline = above[above.length - 1];
-        }
-      }
-      if (!sigUnderline) {
-        sigUnderline = deduped[deduped.length - 1];
-      }
+  if (ctx && scale > 0 && targetSignedLine) {
+    if ((targetSignedLine.text.match(/signed\s*:/gi) || []).length > 1) {
+      return review('Two signing columns share this row. Confirm the engineer field.');
     }
+    const signed = findPhraseBoundsOnLine(targetSignedLine, /signed\s*:/i);
+    const centerY = targetSignedLine.baselineY + 1;
+    const localCenter = cheungBounds && (cheungBounds.x + cheungBounds.x1) / 2;
+    const standardColumn = centerY >= 0.55 * heightPt && centerY <= 0.84 * heightPt &&
+      signed.x < 0.22 * widthPt && (!localCenter || localCenter < 0.45 * widthPt);
+    const useClassicScan = standardColumn && (!dateLabelBounds || dateLabelBounds.x >= 0.45 * widthPt);
+    const region = useClassicScan ? {
+      x0: 0.06 * widthPt * scale, x1: 0.45 * widthPt * scale,
+      y0: 0.55 * heightPt * scale, y1: 0.84 * heightPt * scale,
+    } : {
+      x0: Math.max(0, signed.x1 - 5) * scale,
+      x1: Math.min(widthPt, signed.x1 + 0.4 * widthPt) * scale,
+      y0: (centerY - 10) * scale,
+      y1: (centerY + 10) * scale,
+    };
+    const rules = findHorizontalLines(ctx, region, 165, 0.16 * widthPt * scale)
+      .filter(rule => Math.abs(rule.y / scale - centerY) <= 10 &&
+        rule.length <= 0.36 * widthPt * scale &&
+        rule.x0 <= (signed.x1 + 45) * scale &&
+        (!dateLabelBounds || rule.x0 < dateLabelBounds.x * scale));
+    const near = dedupeHorizontalLines(rules, 6 * scale);
+    if (near.length > 1) return review('Multiple lines beside Signed: need manual review.');
+    sigUnderline = near[0];
   }
 
   // Require at least one concrete anchor (name bounds or scanned underline)
@@ -643,7 +539,7 @@ export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ct
     ? Math.max(50, Math.min(82, nameWidthPt * 0.88))
     : defaultWidthPt;
   const heightSig = widthSig * sigAspect;
-  const gapPt = ((cfg?.gapAboveLinePxAt300 ?? 11) / 300) * 72; // ~2.64 pt
+  const gapPt = ((cfg?.gapAboveLinePxAt300 ?? 11) / 300) * 72;
 
   const lineYPt = sigUnderline
     ? sigUnderline.y / scale
@@ -661,7 +557,7 @@ export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ct
     dateLabelBounds !== null &&
     (centerXPt >= dateLabelBounds.x || xPt + widthSig > dateLabelBounds.x - 4);
 
-  if (pastUnderlineRight || overlapsDate) {
+  if (pastUnderlineRight || overlapsDate || xPt < 0 || xPt + widthSig > widthPt || yPt < 0 || lineYPt > heightPt) {
     return {
       shouldSign: false,
       needsManualCheck: true,
@@ -680,7 +576,7 @@ export function detectIceCertAnchor({ textInfo, widthPt, heightPt, sigAspect, ct
 
   return {
     shouldSign: true,
-    needsManualCheck: false,
+    needsManualCheck: !targetSignedLine || !wilsonLine || !cheungBounds || !sigUnderline || wilsonLines.length > 1,
     xPt,
     yPt,
     widthPt: widthSig,

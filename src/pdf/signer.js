@@ -5,6 +5,7 @@
  * and assembles a flattened image-only PDF preserving exact original page sizes.
  */
 
+import { runOcrOnCanvas, ocrItems } from '../classify/ocr.js';
 import { PDFDocument } from 'pdf-lib';
 import {
   loadPdfDocument,
@@ -18,11 +19,84 @@ import {
   detectIceCertAnchor,
 } from './anchors.js';
 
+function hasTarget(jobType, text) {
+  const normalized = text.replace(/[_\s]+/g, ' ').replace(/’/g, "'");
+  if (jobType === 'designDrawing') {
+    return /structural\s*design\s*checker/i.test(normalized) ||
+      (/cheung\s*yiu\s*sun/i.test(normalized) && /rse\s*38\s*\/\s*06/i.test(normalized));
+  }
+  const firm = /wilson\s*&?\s*associates/i.test(normalized);
+  if (jobType === 'checkCert') {
+    return /design\s*checker(?:'s)?\s*certification/i.test(normalized) ||
+      (firm && /signed\s*for|i\/we certify/i.test(normalized));
+  }
+  return /signed\s*:/i.test(normalized) && (firm || /cheung\s*yiu\s*sun/i.test(normalized));
+}
+
+async function analyzePage(pdfDoc, pageNumber, jobType, sigInfo, projectConfig, cachedOcr) {
+  const textInfo = await extractPageTextItems(pdfDoc, pageNumber);
+  const { widthPt, heightPt } = textInfo;
+  const needsOcr = (Boolean(cachedOcr) || textInfo.fullText.trim().length < 40) && !hasTarget(jobType, textInfo.fullText);
+  if (needsOcr) {
+    try {
+      let words = cachedOcr;
+      if (!words) {
+        const dpi = Math.min(180, 72 * 3800 / Math.max(widthPt, heightPt));
+        const scan = await renderPageToCanvas(pdfDoc, pageNumber, dpi);
+        try {
+          words = ocrItems(await runOcrOnCanvas(scan.canvas), scan.scale);
+        } finally {
+          releaseCanvas(scan.canvas);
+        }
+      }
+      textInfo.items = [...textInfo.items, ...words];
+      textInfo.fullText = textInfo.items.map(i => i.str).join(' ');
+    } catch {
+      return { shouldSign: false, needsManualCheck: true, reason: 'Local OCR could not read this page. Select the signing field.' };
+    }
+  }
+  if (!hasTarget(jobType, textInfo.fullText)) {
+    return { shouldSign: false, needsManualCheck: needsOcr, reason: needsOcr
+      ? 'No reliable signing label in this scan. Review the page.'
+      : 'No matching signing section on this page.' };
+  }
+
+  const dpi = Math.min(jobType === 'designDrawing' ? 108 : 144, 72 * 4096 / Math.max(widthPt, heightPt));
+  const rendered = await renderPageToCanvas(pdfDoc, pageNumber, dpi);
+  try {
+    const detect = {
+      designDrawing: detectDesignDrawingAnchor,
+      checkCert: detectCheckCertAnchor,
+      iceCert: detectIceCertAnchor,
+    }[jobType];
+    const placement = detect({
+      textInfo, widthPt, heightPt, sigAspect: sigInfo.aspectRatio,
+      ctx: rendered.ctx, scale: rendered.scale, cfg: projectConfig?.signing?.[jobType],
+    });
+    if (needsOcr && placement.shouldSign) {
+      placement.confidence = 'medium';
+      placement.reason = 'Local OCR: ' + placement.reason;
+    }
+    if (placement.shouldSign && (placement.yPt < 0 || placement.xPt < 0 ||
+        placement.xPt + placement.widthPt > widthPt || placement.yPt + placement.heightPt > heightPt)) {
+      return { shouldSign: false, needsManualCheck: true, reason: 'The field extends outside this page.' };
+    }
+    return placement;
+  } finally {
+    releaseCanvas(rendered.canvas);
+  }
+}
+
+export function requiresPlacementReview(pages) {
+  return !pages.some(p => p.placement.shouldSign) ||
+    pages.some(({ placement: p }) => p.needsManualCheck || (p.shouldSign && p.confidence !== 'high'));
+}
+
 /**
  * Analyze a PDF for a signing job without flattening yet.
  * Returns per-page metadata and detected signature placements so the user can preview/adjust.
  */
-export async function analyzePdfForSigning({ pdfBytes, jobType, sigInfo, projectConfig }) {
+export async function analyzePdfForSigning({ pdfBytes, jobType, sigInfo, projectConfig, ocrPages = {} }) {
   const pdfDoc = await loadPdfDocument(pdfBytes);
   const pageCount = pdfDoc.numPages;
   const dpi =
@@ -33,81 +107,25 @@ export async function analyzePdfForSigning({ pdfBytes, jobType, sigInfo, project
         : projectConfig?.signing?.iceCert?.flattenDpi ?? 300;
 
   const pages = [];
-  for (let p = 1; p <= pageCount; p++) {
-    const textInfo = await extractPageTextItems(pdfDoc, p);
-    const { widthPt, heightPt } = textInfo;
-    let placement = { shouldSign: false, reason: 'Page does not match signing target.' };
-
-    // For anchor underline pixel scan, render candidate pages at moderate scale (~108–144 DPI)
-    let needsScan = false;
-    if (jobType === 'designDrawing') {
-      const lower = (textInfo.fullText || '').toLowerCase();
-      needsScan = lower.includes('structural design checker') || lower.includes('cheung yiu sun');
-    } else if (jobType === 'checkCert') {
-      const lower = (textInfo.fullText || '').toLowerCase();
-      needsScan =
-        lower.includes("design checker's certification") ||
-        lower.includes('design checker’s certification') ||
-        (lower.includes('i/we certify') && lower.includes('wilson'));
-    } else if (jobType === 'iceCert') {
-      needsScan = p === 1;
+  const threshold = projectConfig?.signing?.alreadySignedWarningThreshold ?? 0.015;
+  try {
+    for (let p = 1; p <= pageCount; p++) {
+      const page = await pdfDoc.getPage(p);
+      const { width, height } = page.getViewport({ scale: 1 });
+      const placement = await analyzePage(pdfDoc, p, jobType, sigInfo, projectConfig, ocrPages[p]);
+      pages.push({
+        pageNumber: p, widthPt: width, heightPt: height,
+        annotationCount: (await page.getAnnotations({ intent: 'display' }).catch(() => [])).length,
+        placement: {
+          ...placement,
+          likelyAlreadySigned: Boolean(placement.shouldSign && placement.inkDensity >= threshold),
+        },
+      });
     }
-
-    if (needsScan) {
-      const scanDpi = jobType === 'designDrawing' ? 72 : 144;
-      const rendered = await renderPageToCanvas(pdfDoc, p, scanDpi);
-      try {
-        if (jobType === 'designDrawing') {
-          placement = detectDesignDrawingAnchor({
-            textInfo,
-            widthPt,
-            heightPt,
-            sigAspect: sigInfo.aspectRatio,
-            ctx: rendered.ctx,
-            scale: rendered.scale,
-            cfg: projectConfig?.signing?.designDrawing,
-          });
-        } else if (jobType === 'checkCert') {
-          placement = detectCheckCertAnchor({
-            textInfo,
-            widthPt,
-            heightPt,
-            sigAspect: sigInfo.aspectRatio,
-            ctx: rendered.ctx,
-            scale: rendered.scale,
-            cfg: projectConfig?.signing?.checkCert,
-          });
-        } else if (jobType === 'iceCert') {
-          placement = detectIceCertAnchor({
-            textInfo,
-            widthPt,
-            heightPt,
-            sigAspect: sigInfo.aspectRatio,
-            ctx: rendered.ctx,
-            scale: rendered.scale,
-            cfg: projectConfig?.signing?.iceCert,
-          });
-        }
-      } finally {
-        releaseCanvas(rendered.canvas);
-      }
-    }
-
-    const threshold = projectConfig?.signing?.alreadySignedWarningThreshold ?? 0.015;
-    pages.push({
-      pageNumber: p,
-      widthPt,
-      heightPt,
-      annotationCount: textInfo.annotationCount,
-      placement: {
-        ...placement,
-        likelyAlreadySigned: Boolean(placement.shouldSign && (placement.inkDensity || 0) >= threshold),
-      },
-    });
+    return { pageCount, dpi, pages };
+  } finally {
+    await pdfDoc.destroy();
   }
-
-  await pdfDoc.destroy();
-  return { pageCount, dpi, pages };
 }
 
 /**
@@ -125,6 +143,10 @@ export async function signAndFlattenPdf({
   const srcDoc = await loadPdfDocument(pdfBytes);
   const outDoc = await PDFDocument.create();
   const pageCount = srcDoc.numPages;
+  if (!placements.some(p => p.shouldSign && p.pageNumber >= 1 && p.pageNumber <= pageCount)) {
+    await srcDoc.destroy();
+    throw new Error('No matching page for the signature.');
+  }
 
   for (let p = 1; p <= pageCount; p++) {
     if (onProgress) onProgress({ page: p, total: pageCount });
@@ -133,6 +155,13 @@ export async function signAndFlattenPdf({
 
     const pagePlan = placements.find((pl) => pl.pageNumber === p);
     if (pagePlan?.shouldSign) {
+      const { xPt, yPt, widthPt: w, heightPt: h } = pagePlan;
+      if (![xPt, yPt, w, h].every(Number.isFinite) || xPt < 0 || yPt < 0 || w <= 0 || h <= 0 ||
+          xPt + w > widthPt + 0.01 || yPt + h > heightPt + 0.01) {
+        releaseCanvas(canvas);
+        await srcDoc.destroy();
+        throw new Error('Signature falls outside page ' + p + '. Review its position.');
+      }
       const xPx = pagePlan.xPt * scale;
       const yPx = pagePlan.yPt * scale;
       const wPx = pagePlan.widthPt * scale;

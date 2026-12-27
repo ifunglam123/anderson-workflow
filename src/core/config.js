@@ -102,8 +102,8 @@ export const DEFAULT_ANDERSON_PROJECT = {
     filenamePattern: '{YYYYMMDD} {Title}',
     illegalFilenameChars: '/\\\\:*?"<>|',
     stage1Outputs: ['docx'],
-    stage2Outputs: ['docx'],
-    pdfBy: 'word-manual',
+    stage2Outputs: ['docx', 'pdf'],
+    pdfBy: 'browser-auto',
   },
   signing: {
     signature: 'assets/wil.png',

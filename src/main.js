@@ -1,6 +1,6 @@
 /**
  * Anderson Workflow System — Main browser application entry point.
- * Dark theme, grouped animated per-document flowlines, single active-step CTA per card,
+ * Grouped per-document flowlines, single active-step CTA per card,
  * direct PC Downloads saving, zero backend, zero AI, zero uploads.
  */
 
@@ -10,6 +10,7 @@ import {
   ensurePdfExtension,
   getHktDateParts,
 } from './core/config.js';
+import { docxToPdfBytes, replaceDocxExtWithPdf } from './docx/to-pdf.js';
 import { generateId, sha256Hex } from './core/hash.js';
 import {
   addHistoryEntry,
@@ -41,7 +42,7 @@ import {
   triggerBrowserDownload,
 } from './core/save.js';
 import { classifyPdfFromText, classifyTextBatch, expandRefNumbers } from './classify/classify.js';
-import { runOcrOnCanvas } from './classify/ocr.js';
+import { runOcrOnCanvas, ocrItems } from './classify/ocr.js';
 import {
   applyStage2Ref,
   createStage1Draft,
@@ -54,11 +55,14 @@ import {
   renderPageToCanvas,
 } from './pdf/renderer.js';
 import { prepareSignatureCanvas } from './pdf/signature.js';
-import { analyzePdfForSigning, signAndFlattenPdf } from './pdf/signer.js';
+import { analyzePdfForSigning, signAndFlattenPdf, requiresPlacementReview } from './pdf/signer.js';
 import { checkCoverLetter, checkSignedPdf } from './pdf/checks.js';
 import { $, escapeHtml, showToast } from './ui/dom.js';
 import { getFlowPathKey, renderDocRail } from './ui/flowline.js';
 import { openDocxPreviewModal, openPdfAdjustModal } from './ui/preview-modal.js';
+
+import { N516_PROJECT } from './core/n516.js';
+import { bindN516, setN516Workspace } from './ui/n516.js';
 
 const state = {
   projects: [],
@@ -85,7 +89,7 @@ async function getSignatureInfo(project) {
     );
   }
   const info = await prepareSignatureCanvas(sigRec.data);
-  state.sigCache.set(pid, info);
+  if (getProject() === project) state.sigCache.set(pid, info);
   return info;
 }
 
@@ -110,14 +114,20 @@ async function hasRequiredAssets(project) {
 // View Navigation & Top Flowline Summary
 // ---------------------------------------------------------------------------
 
+function isN516() {
+  return getProject().projectId === N516_PROJECT.projectId;
+}
+
 function switchView(view) {
+  if (isN516() && view === 'queue') view = 'workflow';
+  $('#n516').hidden = !isN516() || view !== 'workflow';
   state.activeView = view;
   document.querySelectorAll('.nav-tab').forEach((btn) =>
     btn.classList.toggle('active', btn.dataset.view === view)
   );
   ['workflow', 'queue', 'history', 'setup'].forEach((v) => {
     const el = $(`#view-${v}`);
-    if (el) el.hidden = v !== view;
+    if (el) el.hidden = v !== view || (isN516() && v === 'workflow');
   });
   if (view === 'history') refreshHistoryView();
   else if (view === 'setup') renderSettingsTabs();
@@ -151,9 +161,10 @@ async function init() {
   $('#hkt-today').textContent = getHktDateParts().display;
   await requestPersistentStorage();
 
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  if (import.meta.env.PROD && 'serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker
       .register('./sw.js')
+      .then(() => navigator.serviceWorker.ready)
       .then(() => {
         $('#offline-pill').hidden = false;
       })
@@ -162,28 +173,90 @@ async function init() {
 
   await reloadProjectsAndState();
   bindEvents();
+  bindN516();
 }
 
-async function reloadProjectsAndState() {
+function getUrlProjectId() {
+  return new URL(location.href).searchParams.get('project');
+}
+
+function syncUrlProjectId(id) {
+  const url = new URL(location.href);
+  url.searchParams.set('project', id);
+  history.replaceState(history.state, '', url);
+}
+
+async function reloadProjectsAndState(requestedId = getUrlProjectId()) {
   state.projects = await listProjects();
-  if (state.projects.length === 0) {
-    state.activeProject = DEFAULT_ANDERSON_PROJECT;
-  } else {
-    const savedId = await getMeta('activeProjectId');
-    state.activeProject =
-      state.projects.find((p) => p.projectId === savedId) || state.projects[0];
+  if (!state.projects.some(p => p.projectId === DEFAULT_ANDERSON_PROJECT.projectId)) {
+    state.projects.unshift(DEFAULT_ANDERSON_PROJECT);
   }
-
+  // Built-in workspaces are selectable before the first local template import.
+  if (!state.projects.some(p => p.projectId === N516_PROJECT.projectId)) {
+    state.projects.push(N516_PROJECT);
+  }
+  const savedId = await getMeta('activeProjectId');
+  const project = state.projects.find(p => p.projectId === requestedId)
+    || state.projects.find(p => p.projectId === savedId)
+    || state.projects[0];
+  if (state.activeProject && state.activeProject.projectId !== project.projectId) {
+    state.docs = [];
+    state.activeView = 'workflow';
+    $('#tab-builder').replaceChildren();
+    $('#tab-project').replaceChildren();
+    $('#history-table-wrap').replaceChildren();
+    $('#queue-list').replaceChildren();
+    $('#cover-list').replaceChildren();
+    $('#pdf-list').replaceChildren();
+    $('#file-input').value = '';
+    state.sigCache.clear();
+    $('#history-search').value = '';
+    state.pendingAssign = null;
+    state.queue = [];
+    state.history = [];
+    $('#assign-modal').hidden = true;
+    $('#preview-modal').hidden = true;
+    $('#quick-ref-input').value = '';
+    $('#paste-input').value = '';
+  }
+  state.activeProject = project;
+  syncUrlProjectId(project.projectId);
+  document.title = project.displayName + ' Workflow';
+  $('#view-setup').hidden = true;
+  $('#view-history').hidden = true;
+  $('#view-queue').hidden = true;
+  $('.brand-name').textContent = document.title;
+  $('.brand-mark').textContent = project.displayName.charAt(0);
+  const n516 = isN516();
+  $('.flowline').hidden = n516;
+  $('[data-view="queue"]').hidden = n516;
+  $('#view-workflow').hidden = n516 || state.activeView !== 'workflow';
+  $('.page-intro h1').textContent = n516 ? 'Monitoring & letters' : 'Document workflow';
+  $('.page-intro .eyebrow').textContent = project.displayName + (n516 ? ' / Monitoring submissions' : ' / Engineering submissions');
+  $('#setup-banner').hidden = true;
+  setN516Workspace(n516 ? project : null);
   renderProjectSwitcher();
-  const ready = await hasRequiredAssets(state.activeProject);
+  if (n516) {
+    const records = await listHistory(project.projectId);
+    if (state.activeProject !== project) return;
+    state.history = records;
+    switchView('workflow');
+    return;
+  }
+  const [ready, queue, history] = await Promise.all([
+    hasRequiredAssets(project),
+    listQueue(project.projectId),
+    listHistory(project.projectId),
+  ]);
+  if (state.activeProject !== project) return;
   $('#setup-banner').hidden = ready;
-
-  state.queue = await listQueue(getProject().projectId);
-  state.history = await listHistory(getProject().projectId);
+  state.queue = queue;
+  state.history = history;
   syncQueuedDraftsIntoDocs();
   renderQueue();
   renderWorkflowGroups();
   updateFlowlineSummary();
+  switchView(state.activeView);
 }
 
 /**
@@ -237,6 +310,7 @@ function renderProjectSwitcher() {
 // ---------------------------------------------------------------------------
 
 async function handlePdfFiles(fileList) {
+  if (isN516()) return;
   const files = Array.from(fileList).filter((f) => f.name.toLowerCase().endsWith('.pdf'));
   if (files.length === 0) {
     showToast('Please select PDF files.', 'error');
@@ -245,11 +319,15 @@ async function handlePdfFiles(fileList) {
 
   switchView('workflow');
 
+  const project = getProject();
+  const { projectId } = project;
   for (const file of files) {
+    if (getProject() !== project) return;
     const id = generateId();
     const bytes = new Uint8Array(await file.arrayBuffer());
     const hash = await sha256Hex(bytes);
-    const dupMatches = await findHistoryByHash(hash, getProject().projectId);
+    const dupMatches = await findHistoryByHash(hash, projectId);
+    if (getProject() !== project) return;
 
     const doc = {
       id,
@@ -264,6 +342,7 @@ async function handlePdfFiles(fileList) {
       manualOverride: false,
       reason: 'Reading PDF pages…',
       usedOcr: false,
+      ocrPages: {},
       status: 'classifying',
       progressPct: 15,
       progressLabel: 'Reading PDF…',
@@ -277,33 +356,42 @@ async function handlePdfFiles(fileList) {
     state.docs.push(doc);
     renderWorkflowGroups();
 
+    let pdfDoc;
     try {
-      const pdfDoc = await loadPdfDocument(bytes);
+      pdfDoc = await loadPdfDocument(bytes);
       const pageCount = pdfDoc.numPages;
-      const pagesToRead = Math.min(2, pageCount);
+      const scanned = [];
       let combinedText = '';
       let firstPageSize = null;
-      for (let p = 1; p <= pagesToRead; p++) {
-        doc.progressPct = Math.round((p / pagesToRead) * 50);
-        doc.progressLabel = `Reading page ${p}/${pagesToRead}…`;
+      for (let p = 1; p <= pageCount; p++) {
+        doc.progressPct = Math.round((p / pageCount) * 50);
+        doc.progressLabel = `Reading page ${p}/${pageCount}…`;
         renderWorkflowGroups();
         const info = await extractPageTextItems(pdfDoc, p);
+        if (!state.docs.includes(doc)) return;
         if (p === 1) firstPageSize = { width: info.widthPt, height: info.heightPt };
         combinedText += ' ' + info.fullText;
+        if (info.fullText.trim().length < 40) scanned.push(p);
+        if (p >= 2 && classifyPdfFromText(combinedText, pageCount, firstPageSize).detectedType !== 'unsure') break;
       }
 
       let cls = classifyPdfFromText(combinedText, pageCount, firstPageSize);
-      if (cls.detectedType === 'unsure' && combinedText.trim().length < 40) {
+      if (cls.detectedType === 'unsure' && scanned.length) {
         doc.reason = 'Scanned PDF — running local OCR…';
-        let ocrText = '';
-        for (let p = 1; p <= pagesToRead; p++) {
-          doc.progressPct = 50 + Math.round((p / pagesToRead) * 45);
-          doc.progressLabel = `OCR page ${p}/${pagesToRead}…`;
+        let ocrText = combinedText;
+        for (const p of scanned) {
+          if (!state.docs.includes(doc)) return;
+          doc.progressPct = 50 + Math.round((p / pageCount) * 45);
+          doc.progressLabel = `OCR page ${p}/${pageCount}…`;
           renderWorkflowGroups();
-          const rendered = await renderPageToCanvas(pdfDoc, p, 150);
+          const { width, height } = (await pdfDoc.getPage(p)).getViewport({ scale: 1 });
+          const dpi = Math.min(180, 72 * 3800 / Math.max(width, height));
+          const rendered = await renderPageToCanvas(pdfDoc, p, dpi);
           try {
             const res = await runOcrOnCanvas(rendered.canvas);
+            doc.ocrPages[p] = ocrItems(res, rendered.scale);
             ocrText += ' ' + res.text;
+            if (classifyPdfFromText(ocrText, pageCount, firstPageSize).detectedType !== 'unsure') break;
           } finally {
             releaseCanvas(rendered.canvas);
           }
@@ -311,11 +399,26 @@ async function handlePdfFiles(fileList) {
         cls = classifyPdfFromText(ocrText, pageCount, firstPageSize);
         doc.usedOcr = true;
       }
-      await pdfDoc.destroy();
-
       doc.detectedType = cls.detectedType;
       doc.userType = cls.detectedType === 'notInputCoverLetter' ? 'ignore' : cls.detectedType;
       doc.reason = cls.reason + (doc.usedOcr ? ' (via local OCR)' : '');
+      await pdfDoc.destroy();
+      pdfDoc = null;
+      if (!state.docs.includes(doc)) return;
+      if (['designDrawing', 'checkCert', 'iceCert'].includes(doc.userType)) {
+        doc.progressLabel = 'Finding signature fields…';
+        renderWorkflowGroups();
+        // Preflight uses only the local image aspect ratio. Analysis never signs.
+        try {
+          const record = await getProjectFile(projectId, project.signing.signature);
+          if (record && state.docs.includes(doc)) {
+            const sigInfo = await getSignatureInfo(project);
+            await getSigningAnalysis(doc, project, sigInfo);
+          }
+        } catch (error) {
+          doc.reason += ' Preview unavailable: ' + error.message;
+        }
+      }
       doc.status = 'ready';
       doc.progressPct = 100;
       doc.progressLabel = '';
@@ -327,12 +430,15 @@ async function handlePdfFiles(fileList) {
       doc.status = 'error';
       doc.progressPct = 0;
       doc.progressLabel = '';
+    } finally {
+      await pdfDoc?.destroy().catch(() => {});
     }
     renderWorkflowGroups();
   }
 }
 
 function handlePastedText() {
+  if (isN516()) return;
   const ta = $('#paste-input');
   const raw = ta.value.trim();
   if (!raw) return;
@@ -379,7 +485,7 @@ function handlePastedText() {
 }
 
 // ---------------------------------------------------------------------------
-// Rendering Grouped Animated Flowlines
+// Rendering Grouped Flowlines
 // ---------------------------------------------------------------------------
 
 function buildTypeOptions(selected) {
@@ -413,8 +519,12 @@ function renderPrimaryAction(doc) {
 
   if (pathKey === 'pdfSigning') {
     if (doc.status === 'ready') {
+      const review = doc.analysis && !doc.customPlacements && requiresPlacementReview(doc.analysis.pages);
+      if (review) {
+        return `<button type="button" class="btn btn-primary btn-sm" data-act="adjust" data-id="${doc.id}">Review placement</button>`;
+      }
       return `
-        <button type="button" class="btn btn-secondary btn-sm" data-act="adjust" data-id="${doc.id}">Adjust</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-act="adjust" data-id="${doc.id}">${doc.customPlacements || doc.analysis ? 'Preview &amp; adjust' : 'Find signature'}</button>
         <button type="button" class="btn btn-primary btn-sm" data-act="run-doc" data-id="${doc.id}">Sign &amp; Flatten</button>
       `;
     }
@@ -427,20 +537,16 @@ function renderPrimaryAction(doc) {
     `;
   }
 
-  if (pathKey === 'coverLetterCombined') {
-    if (doc.status === 'ready') {
-      return `<button type="button" class="btn btn-primary btn-sm" data-act="run-doc" data-id="${doc.id}">Generate Final</button>`;
-    }
-    if (doc.status === 'readyToSave') {
-      return `
-        <button type="button" class="btn btn-secondary btn-sm" data-act="preview-docx" data-id="${doc.id}">Preview</button>
-        <button type="button" class="btn btn-primary btn-sm" data-act="save-output" data-id="${doc.id}">Save .docx</button>
-      `;
-    }
+  if (doc.outputPdfBytes) {
     return `
-      <span class="mini-stage stage-done">✓ Done</span>
-      <button type="button" class="btn btn-ghost btn-sm" data-act="save-output" data-id="${doc.id}">Save again</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-act="preview-docx" data-id="${doc.id}">Preview</button>
+      <button type="button" class="btn btn-primary btn-sm" data-act="save-output" data-id="${doc.id}">Save .docx</button>
+      <button type="button" class="btn btn-primary btn-sm" data-act="save-pdf" data-id="${doc.id}">Save PDF</button>
     `;
+  }
+
+  if (pathKey === 'coverLetterCombined' && doc.status === 'ready') {
+    return `<button type="button" class="btn btn-primary btn-sm" data-act="run-doc" data-id="${doc.id}">Generate Final</button>`;
   }
 
   // coverLetter2Stage
@@ -458,16 +564,17 @@ function renderPrimaryAction(doc) {
       </form>
     `;
   }
-  if (doc.status === 'readyToSave') {
-    return `
-      <button type="button" class="btn btn-secondary btn-sm" data-act="preview-docx" data-id="${doc.id}">Preview</button>
-      <button type="button" class="btn btn-primary btn-sm" data-act="save-output" data-id="${doc.id}">Save .docx</button>
-    `;
+  return '';
+}
+
+function renderPlacementSummary(doc) {
+  const matched = (doc.customPlacements || doc.analysis.pages.map(page => ({
+    ...page.placement, pageNumber: page.pageNumber,
+  }))).filter(p => p.shouldSign);
+  if (!doc.customPlacements && requiresPlacementReview(doc.analysis.pages)) {
+    return '<div class="inline-warning">Confirm the signature field in the page preview before signing.</div>';
   }
-  return `
-    <span class="mini-stage stage-done">✓ Done</span>
-    <button type="button" class="btn btn-ghost btn-sm" data-act="save-output" data-id="${doc.id}">Save again</button>
-  `;
+  return `<div class="placement-summary">${doc.customPlacements ? 'Confirmed' : 'Detected'} on page ${matched.map(p => p.pageNumber).join(', ')}</div>`;
 }
 
 function renderDocCard(doc) {
@@ -504,7 +611,7 @@ function renderDocCard(doc) {
       : '';
 
   const wordTip = isFinalCover
-    ? `<div class="word-note">To make the PDF, open <code>${escapeHtml(doc.outputFilename)}</code> in Microsoft Word → <strong>File &gt; Save As &gt; PDF</strong>.</div>`
+    ? '<div class="word-note">Check the downloaded PDF for letterhead placement and page breaks.</div>'
     : '';
 
   return `
@@ -544,6 +651,7 @@ function renderDocCard(doc) {
         </div>
       </div>
 
+      ${doc.analysis && doc.status === 'ready' ? renderPlacementSummary(doc) : ''}
       ${renderDocRail(doc)}
       ${errHtml}
       ${dupHtml}
@@ -564,13 +672,11 @@ function renderWorkflowGroups() {
   $('#cover-count').textContent = coverDocs.length ? `(${coverDocs.length})` : '';
   $('#pdf-count').textContent = pdfDocs.length ? `(${pdfDocs.length})` : '';
 
-  const coverReadyCount = coverDocs.filter(
-    (d) => (d.status === 'ready' || d.status === 'error') && d.userType !== 'ignore' && d.userType !== 'unsure'
+  const coverReadyCount = coverDocs.filter(canProcessInBatch).length;
+  const pdfReadyCount = pdfDocs.filter(canProcessInBatch).length;
+  const pdfSaveableCount = pdfDocs.filter(
+    d => d.outputBytes && (d.status === 'readyToSave' || d.status === 'saved')
   ).length;
-  const pdfReadyCount = pdfDocs.filter(
-    (d) => (d.status === 'ready' || d.status === 'error') && d.userType !== 'ignore' && d.userType !== 'unsure'
-  ).length;
-  const pdfSaveableCount = pdfDocs.filter((d) => d.outputBytes && (d.status === 'readyToSave' || d.status === 'saved')).length;
 
   const btnCover = $('#btn-process-cover');
   btnCover.hidden = coverReadyCount < 2;
@@ -603,6 +709,9 @@ function bindDocCardEvents() {
   document.querySelectorAll('[data-act="save-output"]').forEach((btn) =>
     btn.addEventListener('click', () => saveFinalDoc(btn.dataset.id))
   );
+  document.querySelectorAll('[data-act="save-pdf"]').forEach((btn) =>
+    btn.addEventListener('click', () => saveFinalDoc(btn.dataset.id, true))
+  );
   document.querySelectorAll('[data-act="preview-docx"]').forEach((btn) =>
     btn.addEventListener('click', () => previewDocxCard(btn.dataset.id))
   );
@@ -624,6 +733,9 @@ function bindDocCardEvents() {
       if (!d) return;
       d.userType = e.target.value;
       d.manualOverride = d.userType !== d.detectedType;
+      d.status = 'ready';
+      d.errorMessage = '';
+      d.outputBytes = null;
       d.analysis = null;
       d.customPlacements = null;
       renderWorkflowGroups();
@@ -636,6 +748,7 @@ function bindDocCardEvents() {
       const val = e.target.value.trim();
       d.outputFilename =
         d.source === 'pdf' ? ensurePdfExtension(val) : val.endsWith('.docx') ? val : `${val}.docx`;
+      if (d.outputPdfBytes) d.outputPdfFilename = replaceDocxExtWithPdf(d.outputFilename);
       e.target.value = d.outputFilename;
     })
   );
@@ -652,7 +765,7 @@ function bindDocCardEvents() {
 // Per-Document Actions
 // ---------------------------------------------------------------------------
 
-async function runSingleDoc(docId) {
+async function runSingleDoc(docId, batch = false) {
   const doc = state.docs.find((d) => d.id === docId);
   if (!doc) return;
   const project = getProject();
@@ -712,7 +825,9 @@ async function runSingleDoc(docId) {
       doc.progressPct = 100;
       doc.progressLabel = '';
 
-      state.queue = await listQueue(project.projectId);
+      const queue = await listQueue(project.projectId);
+      if (getProject().projectId !== project.projectId) return;
+      state.queue = queue;
       renderQueue();
       renderWorkflowGroups();
       showToast('Stage 1 draft ready — click "Save Draft".', 'success');
@@ -739,13 +854,7 @@ async function runSingleDoc(docId) {
         draftFilename: doc.outputFilename || draft.filename,
         projectConfig: project,
       });
-      const inspected = await inspectCoverLetterDocx(finalDoc.bytes);
-      const qa = checkCoverLetter({
-        stage: 2,
-        filename: finalDoc.filename,
-        inspected,
-        expectedRef: finalDoc.meta.ourRef,
-      });
+      const { inspected, qa, pdfBytes } = await prepareFinalOutputs(finalDoc);
       await addHistoryEntry({
         timestampHkt: getHktDateParts().isoHkt,
         projectId: project.projectId,
@@ -758,6 +867,8 @@ async function runSingleDoc(docId) {
       });
 
       doc.outputBytes = finalDoc.bytes;
+      doc.outputPdfBytes = pdfBytes;
+      doc.outputPdfFilename = replaceDocxExtWithPdf(finalDoc.filename);
       doc.outputFilename = finalDoc.filename;
       doc.outputRef = finalDoc.meta.ourRef;
       doc.inspected = inspected;
@@ -767,7 +878,7 @@ async function runSingleDoc(docId) {
       doc.progressPct = 100;
       doc.progressLabel = '';
       renderWorkflowGroups();
-      showToast(`Final .docx ready (${finalDoc.meta.ourRef}).`, 'success');
+      showToast(`Final DOCX and PDF ready (${finalDoc.meta.ourRef}).`, 'success');
     } else if (['designDrawing', 'checkCert', 'iceCert'].includes(doc.userType)) {
       doc.status = 'processing';
       doc.progressPct = 12;
@@ -775,14 +886,17 @@ async function runSingleDoc(docId) {
       renderWorkflowGroups();
 
       const sigInfo = await getSignatureInfo(project);
-      const analysis =
-        doc.analysis ||
-        (await analyzePdfForSigning({
-          pdfBytes: doc.bytes,
-          jobType: doc.userType,
-          sigInfo,
-          projectConfig: project,
-        }));
+      const analysis = await getSigningAnalysis(doc, project, sigInfo);
+      if (!state.docs.includes(doc)) return;
+      if (!doc.customPlacements && requiresPlacementReview(analysis.pages)) {
+        doc.status = 'ready';
+        doc.progressPct = 0;
+        doc.progressLabel = '';
+        renderWorkflowGroups();
+        if (!batch) await previewPdfDoc(doc.id);
+        else showToast(doc.inputName + ' needs signature review.', 'warning');
+        return;
+      }
 
       const placements =
         doc.customPlacements ||
@@ -797,7 +911,7 @@ async function runSingleDoc(docId) {
         }));
 
       const flagged = placements.filter((pl) => pl.shouldSign && pl.likelyAlreadySigned);
-      if (flagged.length > 0 && !doc.customPlacements) {
+      if (flagged.length > 0) {
         const proceed = window.confirm(
           `"${doc.inputName}" appears to already have dark ink in the signature spot on page ${flagged
             .map((f) => f.pageNumber)
@@ -882,6 +996,28 @@ async function saveStage1DraftDoc(docId) {
   showToast(`Stage 1 saved to Downloads: ${res.location}`, 'success');
 }
 
+async function prepareFinalOutputs(finalDoc) {
+  const inspected = await inspectCoverLetterDocx(finalDoc.bytes);
+  const qa = checkCoverLetter({
+    stage: 2,
+    filename: finalDoc.filename,
+    inspected,
+    expectedRef: finalDoc.meta.ourRef,
+  });
+  const missing = new Set();
+  const pdfBytes = await docxToPdfBytes(finalDoc.bytes, { missing });
+  if (missing.size) {
+    qa.passed = false;
+    qa.checks.push({
+      label: 'PDF contains replacement characters. Check before sending.',
+      ok: false,
+      detail: 'Unsupported characters: ' + [...missing].join(' '),
+    });
+  }
+  qa.checks.push({ label: 'Final PDF generated', ok: true, detail: replaceDocxExtWithPdf(finalDoc.filename) });
+  return { inspected, qa, pdfBytes };
+}
+
 async function applyInlineStage2(docId, refNum) {
   const doc = state.docs.find((d) => d.id === docId);
   if (!doc) return;
@@ -904,13 +1040,7 @@ async function applyInlineStage2(docId, refNum) {
       draftFilename: doc.outputFilename,
       projectConfig: project,
     });
-    const inspected = await inspectCoverLetterDocx(finalDoc.bytes);
-    const qa = checkCoverLetter({
-      stage: 2,
-      filename: finalDoc.filename,
-      inspected,
-      expectedRef: finalDoc.meta.ourRef,
-    });
+    const { inspected, qa, pdfBytes } = await prepareFinalOutputs(finalDoc);
 
     if (doc.queueId) {
       await deleteQueueItem(doc.queueId);
@@ -927,6 +1057,8 @@ async function applyInlineStage2(docId, refNum) {
     });
 
     doc.outputBytes = finalDoc.bytes;
+    doc.outputPdfBytes = pdfBytes;
+    doc.outputPdfFilename = replaceDocxExtWithPdf(finalDoc.filename);
     doc.outputRef = finalDoc.meta.ourRef;
     doc.inspected = inspected;
     doc.checks = qa.checks;
@@ -935,10 +1067,12 @@ async function applyInlineStage2(docId, refNum) {
     doc.progressPct = 100;
     doc.progressLabel = '';
 
-    state.queue = await listQueue(project.projectId);
+    const queue = await listQueue(project.projectId);
+    if (getProject().projectId !== project.projectId) return;
+    state.queue = queue;
     renderQueue();
     renderWorkflowGroups();
-    showToast(`Final .docx ready (${finalDoc.meta.ourRef})!`, 'success');
+    showToast(`Final DOCX and PDF ready (${finalDoc.meta.ourRef})!`, 'success');
   } catch (err) {
     doc.status = 'error';
     doc.errorMessage = err.message;
@@ -947,14 +1081,15 @@ async function applyInlineStage2(docId, refNum) {
   }
 }
 
-async function saveFinalDoc(docId) {
+async function saveFinalDoc(docId, asPdf = false) {
   const doc = state.docs.find((d) => d.id === docId);
-  if (!doc || !doc.outputBytes) return;
-  const mime =
-    doc.source === 'pdf'
-      ? 'application/pdf'
-      : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-  const res = await saveFile(doc.outputFilename, doc.outputBytes, mime);
+  if (!doc || !(asPdf ? doc.outputPdfBytes : doc.outputBytes)) return;
+  const mime = asPdf || doc.source === 'pdf'
+    ? 'application/pdf'
+    : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  const res = asPdf
+    ? await saveFile(doc.outputPdfFilename, doc.outputPdfBytes, mime)
+    : await saveFile(doc.outputFilename, doc.outputBytes, mime);
   doc.status = 'saved';
   renderWorkflowGroups();
   showToast(
@@ -965,28 +1100,38 @@ async function saveFinalDoc(docId) {
   );
 }
 
+async function getSigningAnalysis(doc, project, sigInfo) {
+  if (!doc.analysis) {
+    doc.analysis = await analyzePdfForSigning({
+      pdfBytes: doc.bytes,
+      jobType: doc.userType,
+      sigInfo,
+      projectConfig: project,
+      ocrPages: doc.ocrPages,
+    });
+  }
+  return doc.analysis;
+}
+
 async function previewPdfDoc(docId) {
   const doc = state.docs.find((d) => d.id === docId);
   if (!doc) return;
   try {
     const project = getProject();
     const sigInfo = await getSignatureInfo(project);
-    if (!doc.analysis) {
-      showToast('Detecting signature anchor…');
-      doc.analysis = await analyzePdfForSigning({
-        pdfBytes: doc.bytes,
-        jobType: doc.userType,
-        sigInfo,
-        projectConfig: project,
-      });
-    }
+    if (!doc.analysis) showToast('Locating signature lines…');
+    const analysis = await getSigningAnalysis(doc, project, sigInfo);
+    if (!state.docs.includes(doc) || doc.status !== 'ready') return;
     await openPdfAdjustModal({
       title: doc.outputFilename,
       pdfBytes: doc.bytes,
-      analysis: doc.analysis,
+      analysis,
+      previous: doc.customPlacements,
+      inkThreshold: project.signing.alreadySignedWarningThreshold ?? 0.015,
       sigInfo,
       onSavePlacements: (placements) => {
         doc.customPlacements = placements;
+        renderWorkflowGroups();
         showToast('Signature placement updated.', 'success');
       },
     });
@@ -1019,16 +1164,19 @@ async function removeDocCard(docId) {
   renderWorkflowGroups();
 }
 
+function canProcessInBatch(doc) {
+  return ['ready', 'error'].includes(doc.status)
+    && !['ignore', 'unsure'].includes(doc.userType)
+    && (!doc.analysis || doc.customPlacements || !requiresPlacementReview(doc.analysis.pages));
+}
+
 async function processGroupReady(isPdfGroup) {
-  const targets = state.docs.filter(
-    (d) =>
-      (getFlowPathKey(d) === 'pdfSigning') === isPdfGroup &&
-      (d.status === 'ready' || d.status === 'error') &&
-      d.userType !== 'ignore' &&
-      d.userType !== 'unsure'
+  const targets = state.docs.filter(doc =>
+    (getFlowPathKey(doc) === 'pdfSigning') === isPdfGroup && canProcessInBatch(doc)
   );
-  for (const d of targets) {
-    await runSingleDoc(d.id);
+  for (const doc of targets) {
+    if (!state.docs.includes(doc)) return;
+    if (canProcessInBatch(doc)) await runSingleDoc(doc.id, true);
   }
 }
 
@@ -1149,6 +1297,7 @@ async function confirmAssignStage2() {
   $('#assign-modal').hidden = true;
 
   for (const pair of pairs) {
+    if (pair.queueItem.projectId !== getProject().projectId) return;
     let doc = state.docs.find((d) => d.queueId === pair.queueItem.id);
     if (!doc) {
       doc = {
@@ -1175,7 +1324,10 @@ async function confirmAssignStage2() {
 // ---------------------------------------------------------------------------
 
 async function refreshHistoryView() {
-  state.history = await listHistory(getProject().projectId);
+  const project = getProject();
+  const records = await listHistory(project.projectId);
+  if (getProject() !== project) return;
+  state.history = records;
   renderHistoryTable($('#history-search').value || '');
 }
 
@@ -1227,6 +1379,12 @@ function switchSettingsTab(tab) {
 
 function renderSettingsTabs() {
   const project = getProject();
+  const workspaceOnly = isN516();
+  for (const tab of ['builder', 'project']) {
+    $('.tab-btn[data-tab="' + tab + '"]').hidden = workspaceOnly;
+    $('#tab-' + tab).replaceChildren();
+  }
+  if (workspaceOnly) switchSettingsTab('pack');
   const folderName = getDirectoryName();
 
   $('#tab-pack').innerHTML = `
@@ -1275,9 +1433,9 @@ function renderSettingsTabs() {
     const file = e.target.files[0];
     if (!file) return;
     try {
-      await importSetupPack(file);
+      const { importedProjects } = await importSetupPack(file);
       state.sigCache.clear();
-      await reloadProjectsAndState();
+      await reloadProjectsAndState(importedProjects[0]);
       showToast('Setup pack loaded!', 'success');
       switchView('workflow');
     } catch (err) {
@@ -1295,7 +1453,7 @@ function renderSettingsTabs() {
     try {
       await restoreFullBackup(file);
       state.sigCache.clear();
-      await reloadProjectsAndState();
+      await reloadProjectsAndState(await getMeta('activeProjectId'));
       showToast('Backup restored!', 'success');
       switchView('workflow');
     } catch (err) {
@@ -1303,6 +1461,7 @@ function renderSettingsTabs() {
     }
   });
 
+  if (workspaceOnly) return;
   $('#tab-builder').innerHTML = `
     <div class="settings-card">
       <strong>Load template &amp; signature directly</strong>
@@ -1337,7 +1496,7 @@ function renderSettingsTabs() {
     await importSetupPack(packBlob);
     triggerBrowserDownload(packBlob, 'anderson-setup-pack.zip');
     state.sigCache.clear();
-    await reloadProjectsAndState();
+    await reloadProjectsAndState(DEFAULT_ANDERSON_PROJECT.projectId);
     showToast('Setup complete!', 'success');
     switchView('workflow');
   });
@@ -1402,9 +1561,14 @@ function bindEvents() {
 
   const dropzone = $('#dropzone');
   const fileInput = $('#file-input');
-  dropzone.addEventListener('click', () => fileInput.click());
+  dropzone.addEventListener('click', e => {
+    if (e.target !== fileInput) fileInput.click();
+  });
   dropzone.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') fileInput.click();
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fileInput.click();
+    }
   });
   fileInput.addEventListener('change', (e) => {
     if (e.target.files?.length) handlePdfFiles(e.target.files);
@@ -1470,7 +1634,7 @@ function bindEvents() {
   $('#btn-export-json').addEventListener('click', () => {
     triggerBrowserDownload(
       new Blob([JSON.stringify(state.history, null, 2)], { type: 'application/json' }),
-      `anderson-history-${getHktDateParts().yyyymmdd}.json`
+      `${getProject().projectId}-history-${getHktDateParts().yyyymmdd}.json`
     );
   });
   $('#btn-export-csv').addEventListener('click', () => {
@@ -1479,14 +1643,19 @@ function bindEvents() {
     const csv = [headers.join(','), ...state.history.map((r) => headers.map((h) => esc(r[h])).join(','))].join('\n');
     triggerBrowserDownload(
       new Blob([csv], { type: 'text/csv' }),
-      `anderson-history-${getHktDateParts().yyyymmdd}.csv`
+      `${getProject().projectId}-history-${getHktDateParts().yyyymmdd}.csv`
     );
   });
 
   $('#project-select').addEventListener('change', async (e) => {
-    await setMeta('activeProjectId', e.target.value);
-    state.sigCache.clear();
-    await reloadProjectsAndState();
+    const id = e.target.value;
+    e.target.disabled = true;
+    try {
+      await setMeta('activeProjectId', id);
+      await reloadProjectsAndState(id);
+    } finally {
+      e.target.disabled = false;
+    }
   });
 }
 

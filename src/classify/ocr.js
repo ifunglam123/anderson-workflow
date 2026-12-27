@@ -40,6 +40,18 @@ export async function runOcrOnCanvas(canvas) {
   };
 }
 
+// Keep OCR coordinates in the same top-left point space as PDF.js text.
+export function ocrItems(result, scale) {
+  return result.words.filter(w => w.bbox && w.confidence >= 45 && w.text.trim()).map(w => {
+    const { x0, x1, y0, y1 } = w.bbox;
+    const height = (y1 - y0) / scale;
+    return {
+      str: w.text, x: x0 / scale, x1: x1 / scale, y: y0 / scale, y1: y1 / scale,
+      baselineY: y1 / scale, width: (x1 - x0) / scale, height, source: 'ocr',
+    };
+  });
+}
+
 export async function terminateOcrWorker() {
   if (workerPromise) {
     try {

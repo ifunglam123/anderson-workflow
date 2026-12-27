@@ -16,7 +16,7 @@
         <div class="brand">
           <div class="brand-mark" aria-hidden="true">A</div>
           <div class="brand-text">
-            <h1>Anderson Workflow</h1>
+            <span class="brand-name">Anderson Workflow</span>
             <span class="brand-sub">Wilson &amp; Associates Ltd.</span>
           </div>
         </div>
@@ -41,10 +41,19 @@
       </div>
     </header>
 
+    <div class="page-intro">
+      <div>
+        <p class="eyebrow">Anderson / Engineering submissions</p>
+        <h1>Document workflow</h1>
+      </div>
+      <span class="date-stamp">Hong Kong · <span id="hkt-today"></span></span>
+    </div>
+
     <!-- First-run Setup Banner (properly hidden once assets exist!) -->
     <section id="setup-banner" class="banner banner-info" hidden aria-live="polite">
       <div class="banner-body">
-        <strong>One-time setup needed:</strong> Load your <code>cover-letter-template.docx</code> and <code>wil.png</code> (or import <code>anderson-setup-pack.zip</code>). They stay only inside your browser.
+        <strong>Set up this browser</strong>
+        <span>Import your setup pack or load the Word template and signature locally.</span>
       </div>
       <div class="banner-actions">
         <button id="btn-banner-import" type="button" class="btn btn-primary btn-sm">Import pack</button>
@@ -55,7 +64,7 @@
     <!-- Horizontal Flowline Bar -->
     <div class="flowline" aria-label="Document workflow stages">
       <button type="button" class="flow-step" id="flow-intake" data-flow-target="workflow">
-        <span class="flow-num">1</span>
+        <span class="flow-num">01</span>
         <span class="flow-text">
           <span class="flow-label">Add files or text</span>
           <span class="flow-count" id="flow-intake-count">Drop or paste</span>
@@ -63,7 +72,7 @@
       </button>
       <span class="flow-arrow" aria-hidden="true">→</span>
       <button type="button" class="flow-step" id="flow-review" data-flow-target="workflow">
-        <span class="flow-num">2</span>
+        <span class="flow-num">02</span>
         <span class="flow-text">
           <span class="flow-label">Review &amp; process</span>
           <span class="flow-count" id="flow-review-count">0 items</span>
@@ -71,7 +80,7 @@
       </button>
       <span class="flow-arrow" aria-hidden="true">→</span>
       <button type="button" class="flow-step" id="flow-queue" data-flow-target="queue">
-        <span class="flow-num">3</span>
+        <span class="flow-num">03</span>
         <span class="flow-text">
           <span class="flow-label">Waiting for ref #</span>
           <span class="flow-count" id="flow-queue-count">0 drafts</span>
@@ -79,13 +88,66 @@
       </button>
       <span class="flow-arrow" aria-hidden="true">→</span>
       <button type="button" class="flow-step" id="flow-save" data-flow-target="workflow">
-        <span class="flow-num">4</span>
+        <span class="flow-num">04</span>
         <span class="flow-text">
           <span class="flow-label">Ready to save</span>
           <span class="flow-count" id="flow-save-count">0 outputs</span>
         </span>
       </button>
     </div>
+
+    <main id="n516" hidden>
+      <nav id="n516-jobs" aria-label="N516 document type"></nav>
+      <section class="panel">
+        <header class="panel-header">
+          <h2 id="n516-heading">Monitoring report</h2>
+          <span class="muted small">N516 · Processed in this browser</span>
+        </header>
+        <form id="n516-form">
+          <fieldset id="n516-fields">
+            <div class="n516-grid">
+              <div id="n516-source">
+                <label class="field-label" for="n516-file" id="n516-file-label">Monitoring report PDF</label>
+                <input class="input" id="n516-file" type="file" accept=".pdf"/>
+                <p class="muted small" id="n516-source-note"></p>
+                <div id="n516-tokens" hidden>
+                  <p>Use <code>{{title}}</code> for the subject. Optional fields are <code>{{reference}}</code>, <code>{{date}}</code>, <code>{{period}}</code> and <code>{{interim}}</code>.</p>
+                  <label class="field-label" for="n516-marker">Reference marker in Word</label>
+                  <input class="input" id="n516-marker" placeholder="{{reference}}" />
+                  <button type="button" class="btn btn-secondary btn-sm" id="n516-store">Save template locally</button>
+                </div>
+              </div>
+              <div>
+                <div id="n516-letter" hidden>
+                  <label class="field-label" for="n516-title">Title</label>
+                  <input class="input" id="n516-title" placeholder="Letter subject" />
+                  <div class="n516-pair">
+                    <label>Full reference<input class="input" id="n516-ref" /></label>
+                    <label>Issue date<input class="input" id="n516-date" /></label>
+                  </div>
+                  <div class="n516-pair" id="n516-monitor">
+                    <label>Monitoring period<input class="input" id="n516-period" /></label>
+                    <label>Interim number<input class="input" id="n516-interim" /></label>
+                  </div>
+                  <label class="field-label" for="n516-output">Output filename</label>
+                  <input class="input" id="n516-output" />
+                </div>
+                <div id="n516-checks">
+                  <label class="field-label" for="n516-terms">Text to find in the report</label>
+                  <textarea class="textarea" rows="4" id="n516-terms" placeholder="Enter one phrase or reference per line"></textarea>
+                  <label><input type="checkbox" id="n516-ocr" checked /> Read image-only pages with local OCR</label>
+                </div>
+                <div class="n516-actions">
+                  <button class="btn btn-ghost" id="n516-reset" type="reset">Clear</button>
+                  <button class="btn btn-primary" id="n516-run" type="submit">Check report</button>
+                </div>
+              </div>
+            </div>
+          </fieldset>
+          <div id="n516-result" role="status" aria-live="polite" hidden></div>
+        </form>
+      </section>
+    </main>
 
     <!-- VIEW 1: WORKFLOW (Simplified Main Page) -->
     <main id="view-workflow" class="tab-section">
@@ -94,22 +156,20 @@
         <div class="intake-grid">
           <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop PDF files here or click to pick files">
             <div class="dropzone-icon" aria-hidden="true">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                <polyline points="14 2 14 8 20 8"></polyline>
-                <line x1="12" y1="18" x2="12" y2="12"></line>
-                <polyline points="9 15 12 12 15 15"></polyline>
+              <svg width="34" height="34" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 19H4l2-12h7l2 3h11l2 9h-4M3 19l2 7h22l2-7h-5l-2 3H10l-2-3H3Z"/>
+                <path d="M16 18V4m-5 5 5-5 5 5"/>
               </svg>
             </div>
             <div>
-              <strong>Drop PDFs</strong> or <span class="link-like">browse</span>
+              <strong>Drop PDFs here</strong> or <span class="link-like">browse files</span>
               <div class="muted small">Drawings · Check Certs · ICE Certs</div>
             </div>
             <input id="file-input" type="file" accept=".pdf,application/pdf" multiple hidden />
           </div>
 
           <div class="paste-box">
-            <label for="paste-input" class="field-label">Paste titles or ref numbers</label>
+            <label for="paste-input" class="field-label">Cover letter titles or references</label>
             <textarea
               id="paste-input"
               class="textarea"
@@ -117,8 +177,8 @@
               placeholder="20261217 Updated Piazza Details&#10;15645-15646&#10;Updated PWCL Details | 15647"
             ></textarea>
             <div class="paste-actions">
-              <span class="muted small">Today (HKT): <span id="hkt-today"></span></span>
-              <button id="btn-add-text" type="button" class="btn btn-primary btn-sm">Add</button>
+              <span class="muted small">One entry per line</span>
+              <button id="btn-add-text" type="button" class="btn btn-primary btn-sm">Add to workflow</button>
             </div>
           </div>
         </div>
@@ -128,8 +188,8 @@
       <section id="group-cover-letters" class="panel" hidden aria-label="Cover Letters workflow">
         <div class="panel-header">
           <div>
-            <h2>Cover Letters <span id="cover-count" class="muted small"></span></h2>
-            <p class="panel-sub">Stage 1 draft → Save draft → Enter ref # → Stage 2 final .docx</p>
+            <h2><span class="track">Track A</span> Cover Letters <span id="cover-count" class="muted small"></span></h2>
+            <p class="panel-sub">Save a draft or enter a reference to generate the final DOCX and PDF.</p>
           </div>
           <div class="panel-actions">
             <button id="btn-process-cover" type="button" class="btn btn-secondary btn-sm" hidden>Process ready</button>
@@ -143,11 +203,11 @@
       <section id="group-pdf-signing" class="panel" hidden aria-label="PDF Signing workflow">
         <div class="panel-header">
           <div>
-            <h2>PDF Signing <span id="pdf-count" class="muted small"></span></h2>
-            <p class="panel-sub">Upload → Detect → Sign &amp; flatten → Save PDF (original filename kept)</p>
+            <h2><span class="track">Track B</span> PDF Signing <span id="pdf-count" class="muted small"></span></h2>
+            <p class="panel-sub">Check the detected position, then sign and save the flattened PDF.</p>
           </div>
           <div class="panel-actions">
-            <button id="btn-process-pdf" type="button" class="btn btn-secondary btn-sm" hidden>Sign ready</button>
+            <button id="btn-process-pdf" type="button" class="btn btn-secondary btn-sm" hidden>Sign ready PDFs</button>
             <button id="btn-download-zip" type="button" class="btn btn-secondary btn-sm" hidden>Save all (.zip)</button>
             <button id="btn-clear-pdf" type="button" class="btn btn-ghost btn-sm">Clear done</button>
           </div>
@@ -156,9 +216,7 @@
       </section>
 
       <!-- Subtle empty hint when no active documents -->
-      <div id="workflow-empty" class="empty-state">
-        Drop PDFs or paste titles above to start. Each document will appear in its own animated flowline.
-      </div>
+      <div id="workflow-empty" class="empty-state"></div>
     </main>
 
     <!-- VIEW 2: QUEUE TAB (Step 3 — FIFO Cover Letter Drafts) -->
@@ -251,7 +309,7 @@
       <div id="assign-modal-body" class="modal-body"></div>
       <div class="modal-footer">
         <button id="btn-assign-cancel" type="button" class="btn btn-secondary">Cancel</button>
-        <button id="btn-assign-confirm" type="button" class="btn btn-primary">Confirm &amp; generate final .docx</button>
+        <button id="btn-assign-confirm" type="button" class="btn btn-primary">Confirm &amp; generate DOCX and PDF</button>
       </div>
     </div>
   </div>
