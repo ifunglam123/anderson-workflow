@@ -1,6 +1,6 @@
 // Network-first transparent Service Worker cache.
 // Caches only app shell assets; never touches user documents or IndexedDB.
-const CACHE_NAME = 'anderson-workflow-v8';
+const CACHE_NAME = 'anderson-workflow-v9';
 const SHELL = ['./', './index.html'];
 
 self.addEventListener('install', (event) => {

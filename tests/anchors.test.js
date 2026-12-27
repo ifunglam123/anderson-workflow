@@ -266,10 +266,10 @@ describe('Signature placement on different layouts', () => {
 });
 
 describe('service worker & private asset guardrails', () => {
-  it('uses CACHE_NAME anderson-workflow-v8 and network-first fetch handler', () => {
+  it('uses CACHE_NAME anderson-workflow-v9 and network-first fetch handler', () => {
     const swPath = path.resolve(process.cwd(), 'public/sw.js');
     const sw = fs.readFileSync(swPath, 'utf8');
-    expect(sw).toContain("const CACHE_NAME = 'anderson-workflow-v8';");
+    expect(sw).toContain("const CACHE_NAME = 'anderson-workflow-v9';");
     expect(sw).toMatch(/fetch\(request\)[\s\S]*caches\.match\(request\)/);
     expect(sw).toContain("url.protocol !== 'http:' && url.protocol !== 'https:'");
     expect(sw).toContain('url.origin !== self.location.origin');

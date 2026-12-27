@@ -74,7 +74,7 @@ code {
   color: #fff;
   font: bold 26px/1 Georgia, serif;
   border-radius: 8px;
-  border-bottom: 4px solid #28b7a3;
+  border-bottom: 4px solid var(--accent-solid);
 }
 .brand-name { display: block; font-size: 16px; font-weight: 650; letter-spacing: -.035em; }
 .brand-sub { font-size: 11px; color: var(--text-muted); }
@@ -88,7 +88,7 @@ code {
   cursor: pointer;
 }
 .nav-tab:hover { background: var(--surface-hover); }
-.nav-tab.active { background: var(--masthead); color: #fff; }
+.nav-tab.active { background: var(--accent-soft); color: var(--accent); }
 
 .page-intro {
   display: flex;
@@ -99,10 +99,11 @@ code {
   padding: 32px 34px 50px;
   border-radius: var(--radius-lg);
   background-color: var(--masthead);
-  background-image: linear-gradient(90deg, #102f49 34%, transparent),
+  background-image: linear-gradient(90deg, var(--masthead) 34%, transparent),
     linear-gradient(#ffffff0b 1px, transparent 1px),
     linear-gradient(90deg, #ffffff0b 1px, transparent 1px);
   background-size: 100% 100%, 24px 24px, 24px 24px;
+  border: 1px solid #294962;
   color: white;
 }
 .eyebrow, .date-stamp, .track, .field-label {
@@ -225,7 +226,7 @@ code {
   border: 1px solid var(--border);
   background: var(--surface);
   overflow: hidden;
-  box-shadow: 0 4px 14px #112d4510;
+  box-shadow: 0 5px 16px #0003;
 }
 .flow-arrow { display: none; }
 .flow-step {
@@ -355,7 +356,7 @@ code {
 .dropzone {
   border: 1.5px dashed var(--accent-border);
   border-radius: var(--radius-md);
-  background: #f2faf9;
+  background: #10292f;
   padding: 16px;
   display: flex;
   flex-direction: column;
@@ -426,6 +427,7 @@ code {
 .input:focus, .select:focus, .textarea:focus {
   outline: none;
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .select option {
@@ -473,7 +475,7 @@ code {
 }
 
 .btn:disabled {
-  opacity: 0.4;
+  opacity: 0.6;
   cursor: not-allowed;
 }
 
@@ -485,7 +487,7 @@ code {
 .btn-primary {
   min-height: 34px;
   background: var(--accent-solid);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -723,7 +725,7 @@ code {
 .rail-node.is-done .rail-dot {
   background: var(--success);
   border-color: var(--success);
-  color: #ffffff;
+  color: var(--on-accent);
 }
 
 .rail-node.is-done .rail-label {
@@ -1044,7 +1046,7 @@ tr:last-child td {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(21, 21, 19, 0.48);
+  background: rgba(2, 7, 14, 0.76);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1136,6 +1138,7 @@ tr:last-child td {
 }
 
 .canvas-wrap {
+  color-scheme: light;
   max-width: 100%;
   line-height: 0;
   position: relative;
@@ -1147,7 +1150,7 @@ tr:last-child td {
 .placement-summary { color: var(--accent); font-size: 13px; font-weight: 600; }
 .sig-overlay-box {
   position: absolute;
-  border: 1px dashed var(--accent-solid);
+  border: 1px dashed #006963;
   background: #0096880d;
   cursor: move;
   box-sizing: border-box;
@@ -1160,7 +1163,7 @@ tr:last-child td {
   bottom: -6px;
   width: 12px;
   height: 12px;
-  background: var(--accent-solid);
+  background: #006963;
   border: 2px solid #fff;
   border-radius: 3px;
   cursor: nwse-resize;
@@ -1220,10 +1223,17 @@ tr:last-child td {
 .docx-preview-wrap {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: var(--surface-hover);
+  background: var(--bg);
   padding: 12px;
   max-height: 55vh;
   overflow: auto;
+}
+
+/* Preserve the document's own ink and paper colors inside the dark preview. */
+.docx-preview-wrap .docx-preview-doc-wrapper {
+  color-scheme: light;
+  color: #111;
+  background: var(--bg-elevated);
 }
 
 /* Toasts */
@@ -1238,8 +1248,8 @@ tr:last-child td {
 }
 
 .toast {
-  background: var(--text);
-  color: #f8fafc;
+  background: var(--surface-hover);
+  color: var(--text);
   border: 1px solid var(--border-strong);
   padding: 10px 14px;
   border-radius: var(--radius-sm);
@@ -1248,15 +1258,15 @@ tr:last-child td {
 }
 
 .toast-error {
-  background: var(--danger);
+  background: var(--danger-soft);
   border-color: var(--danger-border);
-  color: #ffe4e6;
+  color: var(--danger);
 }
 
 .toast-success {
-  background: var(--success);
+  background: var(--success-soft);
   border-color: var(--success-border);
-  color: #d1fae5;
+  color: var(--success);
 }
 
 /* N516 template and report tools */
@@ -1305,7 +1315,7 @@ tr:last-child td {
 }
 #workflow-empty:empty { display: none; }
 .flow-step:focus-visible { outline-offset: -3px; }
-:focus-visible { outline: 3px solid #3699de; outline-offset: 3px; }
+:focus-visible { outline: 3px solid #80beff; outline-offset: 3px; }
 @media (max-width: 960px) {
   .main-nav { order: 3; width: 100%; }
   .topbar { padding-bottom: 4px; }
